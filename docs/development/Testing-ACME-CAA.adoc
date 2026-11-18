@@ -1,0 +1,165 @@
+= Testing ACME CAA =
+
+== Scope ==
+
+These instructions cover the shared CAA policy engine and optional dnsjava
+adapter. The adapter is disabled by default. Building it does not enable CAA
+enforcement in ACME. Installed enrollment and enforcement testing requires
+the separate ACME integration.
+
+Start with the normal prerequisites in link:Building_PKI.md[Building PKI].
+Maven resolves the adapter dependency through its configured repositories
+and local cache; no manual JAR preparation is needed for these tests.
+
+== Maven Tests ==
+
+Run the core tests without either optional profile:
+
+....
+mvn -B -ntp -pl base/acme -am -Dapi.v1=true \
+    -Dtest='CAA*Test,DefaultCAAValidatorTest' \
+    -Dsurefire.failIfNoSpecifiedTests=false test
+....
+
+To test the adapter and its controlled TCP responses, select both profiles:
+
+....
+python3 tests/caa-plugin/check-reports.py unit --prepare
+python3 tests/caa-plugin/check-reports.py operational --prepare
+mvn -B -ntp -Pacme-dnsjava,acme-caa-tests \
+    -pl tests/caa-plugin -am -Dapi.v1=true \
+    -Ddnsjava.version="${DNSJAVA_VERSION:-3.7.1}" \
+    -Dtest='CAA*Test,DefaultCAAValidatorTest,DNSJavaCAAProviderTest,DNSJavaCAALimitsTest,!CAADNSSECIntegrationTest' \
+    -Dsurefire.failIfNoSpecifiedTests=false test
+python3 tests/caa-plugin/check-reports.py unit
+python3 tests/caa-plugin/check-reports.py operational
+....
+
+Maven resolves dnsjava through its configured repositories and local cache.
+The first online build also prepares other Maven plugins and dependencies.
+Add `-o` to subsequent Maven commands only after those inputs are cached.
+The report checks reject missing, incomplete, failed or skipped suites.
+
+== Adapter Limits and Capacity Measurements ==
+
+`DNSJavaCAALimitsTest` establishes the supported boundary behavior:
+
+* Complete RRsets at 1023 and 1024 records are preserved; 1025 records are
+  rejected. Different value sizes and records spread across answer,
+  authority and additional sections exercise record counts independently
+  of one particular wire shape.
+* Chains around the 16-redirect boundary cover CNAME, DNAME and mixed
+  aliases, within one response and across responses, ending in either
+  CAA records or established absence. Mixed alias cycles must fail.
+* EDE diagnostic boundaries cover missing/empty text, control characters,
+  Unicode and truncation without losing the numeric code or splitting a
+  supplementary character.
+* The transport configuration accepts 1 and 1024, rejects invalid values,
+  and sends no queries during initialization. This does not qualify 1024
+  concurrent operations.
+
+These tests establish correctness and a supported envelope. They do not
+show that the chosen ceilings are production optima. Generous timeouts isolate
+record and redirect counts from CI worker speed; admission under a count limit
+does not guarantee completion within the default timeouts. The 16-hop allowance
+follows dnsjava's initial default. The 1024-record ceiling bounds processing
+after parsing; the diagnostic cap of 1024 UTF-16 code units is a retention policy.
+The transport default of eight matches the validator's initial concurrency
+and remains provisional. Its configurable maximum of 1024 is an
+administrative ceiling. All limits apply to their documented instance,
+not to aggregate work across every client in a process.
+
+=== Optional Capacity Profile ===
+
+`DNSJavaCAAProviderTest` verifies that capacity rejection preserves the query
+budget and that pre-send failures release transport slots. The optional profile
+adds concurrent workload and recovery measurements to those required unit checks.
+
+Run this separately from the required suites. It compares capacities
+against single-name validations using a controlled TCP fixture, with
+fast, delayed, silent and mixed replies. The mixed workload includes
+timeouts and larger RRsets. Burst and paced callers expose rejection
+and recovery behavior without adding performance assertions to CI.
+
+....
+mvn -B -ntp -Pacme-dnsjava \
+    -pl base/acme/caa-plugins/dnsjava -am -Dapi.v1=true \
+    -Ddnsjava.version="${DNSJAVA_VERSION:-3.7.1}" \
+    -Dtest=DNSJavaCAACapacityProfileTest \
+    -Dsurefire.failIfNoSpecifiedTests=false \
+    -Dcaa.test.capacityProfile=true \
+    -Dcaa.capacityProfile.capacities=1,2,4,8,16,32 \
+    -Dcaa.capacityProfile.callers=32 \
+    -Dcaa.capacityProfile.requests=256 \
+    -Dcaa.capacityProfile.validationConcurrency=8 \
+    -Dcaa.capacityProfile.queryTimeoutMillis=200 \
+    -Dcaa.capacityProfile.replyDelayMillis=20 \
+    -Dcaa.capacityProfile.largeRrsetRecords=64 \
+    -Dcaa.capacityProfile.pacedGapMillis=10 test
+....
+
+The command shows the defaults. Capacities and validation concurrency
+accept 1 through 1024, callers 1 through 128, requests 1 through 100000,
+query timeout and reply delay 1 through 5000 milliseconds, paced gap
+1 through 1000 milliseconds, and large RRsets 1 through 1024 records.
+Rows have a 60-second completion bound;
+reduce the request count for slow, low-concurrency profiles. The whole
+profile also has a ten-minute bound. Invalid settings fail the run.
+
+Results and the selected parameters are written under
+`base/acme/caa-plugins/dnsjava/target/` as `caa-capacity-profile.csv` and
+`caa-capacity-profile.properties`. The CSV reports success, denial,
+limit-exhaustion, timeout and other failure counts, observed DNS queries,
+successful-operation p50/p95/p99 latency, error p95 latency, successful
+validations per second, and time to recover after healthy replies resume.
+`NaN` means no samples in that latency category. A failed recovery is
+reported explicitly rather than treated as a successful measurement.
+
+Keep rejection counts alongside latency: fast rejection does not demonstrate
+healthy throughput. Percentiles from rows with few successes are not stable
+tail-latency estimates. Raise the paced request count or lower offered load
+to collect more successful samples. Per-operation latency starts when a caller
+invokes the validator. Investigate denials, other errors and failed recovery
+before interpreting a comparison. Inspect the exact message and timing of any
+transport warning; a warning alone does not establish timeout-sweep retention
+as its cause. The paced rate is controlled per caller;
+a finite request count does not establish steady-state performance. The validator has its own
+admission limit, so increasing transport capacity above eight while leaving
+validation concurrency at eight need not increase successful throughput.
+Repeat with different validation concurrency to examine that interaction.
+
+Resource deltas cover the whole JVM, including the DNS fixture and its
+workers. Heap deltas can be negative after GC; unavailable descriptor
+counts are reported as -1. Limit-summary logging is suppressed through
+the project's JUL binding and restored afterwards. These results exclude
+normal rejection-log overhead. They do not isolate adapter allocation or
+establish a production capacity limit.
+
+Deployment calibration still needs representative SAN shapes, resolver
+DNSSEC work, warm/cold caches, upstream latency and longer sustained runs.
+Use a private resolver fixture for those measurements. This loopback
+profile does not exercise real DNSSEC validation, public DNS or issuance.
+
+== Optional DNSSEC Fixture ==
+
+The private DNSSEC tests require BIND, its DNSSEC signing utilities,
+Unbound and Python 3. They start test daemons on ephemeral loopback ports
+without changing the host resolver configuration or system trust anchors.
+
+....
+python3 tests/caa-plugin/check-reports.py dnssec --prepare
+mvn -B -ntp -Pacme-dnsjava,acme-caa-tests \
+    -pl tests/caa-plugin -am -Dapi.v1=true \
+    -Ddnsjava.version="${DNSJAVA_VERSION:-3.7.1}" \
+    -Dcaa.test.dnssec=true -Dtest=CAADNSSECIntegrationTest \
+    -Dsurefire.failIfNoSpecifiedTests=false test
+python3 tests/caa-plugin/check-reports.py dnssec
+....
+
+Missing tools fail an explicitly enabled fixture run. Without opt-in, this
+suite is skipped and does not establish DNSSEC coverage. Fixture results
+are separate from installed ACME enrollment tests and product qualification.
+
+Security-sensitive: provider loading, DNS response handling and delegated
+DNSSEC trust require focused review. Passing these tests does not establish
+complete CAA enforcement, public-trust compliance or product qualification.
