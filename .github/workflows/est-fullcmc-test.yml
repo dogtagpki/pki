@@ -212,10 +212,13 @@ jobs:
           docker exec pki certutil -A -d $SHARED/nssdb-temp -n "est-test-user" \
               -t ",," -i $SHARED/est-test-user.crt -f $SHARED/nssdb-temp/password.txt
 
-          # Get certificate details using certutil for correct formatting
-          CERT_SERIAL_HEX=$(docker exec pki certutil -L -d $SHARED/nssdb-temp -n "est-test-user" | \
-              grep -A1 "Serial Number:" | tail -1 | tr -d ' :' | tr -d '\n')
+          # Get certificate serial via openssl (certutil -L wraps large serials
+          # across multiple lines, which truncates a naive grep/tail parse)
+          CERT_SERIAL_HEX=$(docker exec pki openssl x509 -in $SHARED/est-test-user.crt -noout -serial | cut -d= -f2)
           CERT_SERIAL_DEC=$(python3 -c "print(int('$CERT_SERIAL_HEX', 16))")
+
+          # Get issuer/subject using certutil for LDAP-compatible DN ordering
+          # (openssl's DN field order doesn't match what EST's LDAP lookup expects)
 
           CERT_ISSUER=$(docker exec pki certutil -L -d $SHARED/nssdb-temp -n "est-test-user" | \
               grep "Issuer:" | sed 's/.*Issuer: "\(.*\)"/\1/')
@@ -249,10 +252,15 @@ jobs:
       - name: Test EST fullcmc with mutual TLS (baseline)
         run: |
           # Generate RSA CSR for device cert with SAME subject as EST user cert
+          # (CN must precede UID here: estFullcmcDeviceCert's RAHeaderClientCertSubjectNameConstraint
+          # compares against the retained client cert subject in CN,UID order)
           docker exec pki openssl req -new -newkey rsa:2048 -nodes \
               -keyout $SHARED/device-mtls.key \
               -out $SHARED/device-mtls.csr \
-              -subj "/UID=est-test-user/CN=test.example.com"
+              -subj "/CN=test.example.com/UID=est-test-user"
+          
+          # Extract public key from CSR for later verification
+          docker exec pki openssl req -in $SHARED/device-mtls.csr -noout -pubkey -out $SHARED/device-mtls-csr.pubkey
 
           # Convert to DER base64
           docker exec pki openssl req -in $SHARED/device-mtls.csr -outform DER -out $SHARED/device-mtls.der
@@ -273,30 +281,55 @@ jobs:
           # Generate CMC request
           docker exec pki CMCRequest $SHARED/device-mtls-cmc.cfg
 
-          # Submit with mutual TLS
-          docker exec pki curl -sS \
-              --cacert ca_signing.crt \
-              --cert $SHARED/est-test-user.crt \
-              --key $SHARED/est-test-user.key \
-              -H "Content-Type: application/pkcs7-mime; smime-type=CMC-request" \
-              --data-binary @$SHARED/device-mtls-cmc.req \
-              https://pki.example.com:8443/.well-known/est/fullcmc \
-              -o $SHARED/device-mtls-response.b64 \
-              -w 'HTTP Status: %{http_code}\n' || true
+          # Submit with mutual TLS and capture HTTP status
+          HTTP_STATUS=$(docker exec pki curl -sS \
+          --cacert ca_signing.crt \
+          --cert $SHARED/est-test-user.crt \
+          --key $SHARED/est-test-user.key \
+          -H "Content-Type: application/pkcs7-mime; smime-type=CMC-request" \
+          --data-binary @$SHARED/device-mtls-cmc.req \
+          https://pki.example.com:8443/.well-known/est/fullcmc \
+          -o $SHARED/device-mtls-response.b64 \
+          -w '%{http_code}')
 
-          # Check certificate database
-          docker exec pki pki ca-cert-find --uid "est-test-user" --name "test.example.com" --status VALID > baseline-cert-output || true
-          cat baseline-cert-output
+          echo "HTTP Status: $HTTP_STATUS"
 
-          if grep -q "test.example.com" baseline-cert-output; then
-            echo "PASS: Baseline certificate enrolled"
-          else
-            echo "ERROR: Baseline certificate not enrolled"
+          # Verify HTTP 200 response
+          if [ "$HTTP_STATUS" != "200" ]; then
+          echo "ERROR: EST enrollment failed with HTTP $HTTP_STATUS"
+          exit 1
+          fi
+
+          # Decode base64 response with AtoB
+          docker exec pki AtoB $SHARED/device-mtls-response.b64 $SHARED/device-mtls-response.der
+
+          # Parse CMC response
+          docker exec pki bash -c "CMCResponse -d $SHARED/nssdb-testuser -i $SHARED/device-mtls-response.der 2>&1 | tee $SHARED/baseline-cmc-output"
+
+          # Verify CMC response contains a certificate
+          if ! docker exec pki grep -q "Certificate:" $SHARED/baseline-cmc-output; then
+            echo "ERROR: No certificate in CMC response"
             exit 1
           fi
 
-          # Check CMC response (informational)
-          docker exec pki CMCResponse -d $SHARED/nssdb-testuser -i $SHARED/device-mtls-response.b64 2>&1 | tee cmc-output || true
+          # Extract the issued cert's serial from the CMCResponse text dump, then
+          # fetch the actual certificate from the CA directly (CMCResponse's output
+          # is a decoded field dump, not PEM, so it can't be re-parsed into a cert)
+          DEVICE_SERIAL=$(docker exec pki grep -m1 "Serial Number:" $SHARED/baseline-cmc-output | sed 's/.*Serial Number: //')
+          echo "Issued device cert serial: $DEVICE_SERIAL"
+
+          docker exec pki pki ca-cert-export "$DEVICE_SERIAL" --output-file $SHARED/device-mtls-issued.crt
+
+          # Extract public key from issued certificate
+          docker exec pki openssl x509 -in $SHARED/device-mtls-issued.crt -noout -pubkey -out $SHARED/device-mtls-issued.pubkey
+
+          # Compare public keys
+          if docker exec pki diff $SHARED/device-mtls-csr.pubkey $SHARED/device-mtls-issued.pubkey; then
+            echo "PASS: Issued certificate public key matches CSR"
+          else
+            echo "ERROR: Public key mismatch between CSR and issued certificate"
+            exit 1
+          fi
 
       - name: Get EST subsystem certificate subject DN
         run: |
@@ -315,6 +348,11 @@ jobs:
           # Verify UTF8STRING encoding
           docker exec pki openssl x509 -in $SHARED/est-subsystem.crt -outform DER -out $SHARED/est-subsystem.der
           docker exec pki openssl asn1parse -inform DER -in $SHARED/est-subsystem.der | grep UTF8STRING
+
+          # Count certificates for this subject AFTER baseline issuance
+          BASELINE_CERT_COUNT=$(docker exec pki pki ca-cert-find --uid "est-test-user" --name "test.example.com" --status VALID | grep -c "Serial Number:" || echo "0")
+          echo "Certificate count after baseline issuance: $BASELINE_CERT_COUNT"
+          echo "BASELINE_CERT_COUNT=$BASELINE_CERT_COUNT" >> $GITHUB_ENV
 
       - name: Create self-signed certificate with matching subject DN
         run: |
@@ -374,56 +412,139 @@ jobs:
               -K Secret.123 \
               -W Secret.123
 
-      - name: Test EST fullcmc with alternative certificate
+      - name: Test EST fullcmc with BasicAuth only (no TLS cert)
         run: |
-          # Generate RSA CSR with arbitrary subject
+          # Reuse the SAME CSR from baseline test
+          # CSR subject: /CN=test.example.com/UID=est-test-user
+          # Already exists at $SHARED/device-mtls.csr and $SHARED/device-mtls.p10
+
+          # Reuse the SAME CMC request config, but regenerate to ensure fresh request
+          # This uses est-test-user cert to sign (same as baseline)
+          docker exec pki bash -c "cat > $SHARED/device-basicauth-cmc.cfg << EOF
+          dbdir=$SHARED/nssdb-testuser
+          password=Secret.123
+          tokenname=internal
+          nickname=est-test-user
+          format=pkcs10
+          numRequests=1
+          input=$SHARED/device-mtls.p10
+          output=$SHARED/device-basicauth-cmc.req
+          EOF"
+
+          # Generate CMC request (same CSR, same signing cert as baseline)
+          docker exec pki CMCRequest $SHARED/device-basicauth-cmc.cfg
+
+          # Submit with BasicAuth (no client cert in TLS) and capture HTTP status
+          HTTP_STATUS=$(docker exec pki curl -sS \
+          --cacert ca_signing.crt \
+          -u est-test-user:Secret.123 \
+          -H "Content-Type: application/pkcs7-mime; smime-type=CMC-request" \
+          --data-binary @$SHARED/device-basicauth-cmc.req \
+          https://pki.example.com:8443/.well-known/est/fullcmc \
+          -o $SHARED/device-basicauth-response.b64 \
+          -w '%{http_code}')
+
+          echo "HTTP Status: $HTTP_STATUS"
+
+          # Verify request was rejected with HTTP 400
+          if [ "$HTTP_STATUS" != "400" ]; then
+            echo "ERROR: Expected HTTP 400, got HTTP $HTTP_STATUS"
+            exit 1
+          fi
+
+           # Count certificates AFTER BasicAuth attempt
+          AFTER_BASICAUTH_CERT_COUNT=$(docker exec pki pki ca-cert-find --uid "est-test-user" --name "test.example.com" --status VALID | grep -c "Serial Number:" || echo "0")
+          echo "Certificate count after BasicAuth attempt: $AFTER_BASICAUTH_CERT_COUNT"
+
+          # Verify count did NOT change (no new cert was issued)
+          if [ "$AFTER_BASICAUTH_CERT_COUNT" != "$BASELINE_CERT_COUNT" ]; then
+            echo "ERROR: Certificate count changed from $BASELINE_CERT_COUNT to $AFTER_BASICAUTH_CERT_COUNT"
+            echo "A new certificate was issued when it should have been rejected!"
+            exit 1
+          fi
+
+          echo "PASS: BasicAuth request rejected (HTTP 400) and certificate count unchanged ($BASELINE_CERT_COUNT)"
+
+          # Decode and parse CMC response
+          docker exec pki AtoB $SHARED/device-basicauth-response.b64 $SHARED/device-basicauth-response.der
+          docker exec pki bash -c "CMCResponse -d $SHARED/nssdb-testuser -i $SHARED/device-basicauth-response.der 2>&1 | tee $SHARED/basicauth-cmc-output"
+
+      - name: Test EST fullcmc with fake subsystem cert (arbitrary subject)
+        run: |
+          # Generate RSA CSR with arbitrary subject (different from baseline)
           docker exec pki openssl req -new -newkey rsa:2048 -nodes \
-              -keyout $SHARED/device-alt.key \
-              -out $SHARED/device-alt.csr \
-              -subj "/CN=Arbitrary Device,O=DIFFERENT ORG,C=US"
+              -keyout $SHARED/device-arbitrary.key \
+              -out $SHARED/device-arbitrary.csr \
+              -subj "/CN=Arbitrary Device/O=DIFFERENT ORG/C=US"
 
           # Convert to DER base64
-          docker exec pki openssl req -in $SHARED/device-alt.csr -outform DER -out $SHARED/device-alt.der
-          docker exec pki openssl base64 -in $SHARED/device-alt.der -out $SHARED/device-alt.p10
+          docker exec pki openssl req -in $SHARED/device-arbitrary.csr -outform DER -out $SHARED/device-arbitrary.der
+          docker exec pki openssl base64 -in $SHARED/device-arbitrary.der -out $SHARED/device-arbitrary.p10
 
-          # Create CMC request signed with alternative cert
-          docker exec pki bash -c "cat > $SHARED/device-alt-cmc.cfg << EOF
+          # Create CMC request signed with FAKE alternative cert (not est-test-user)
+          docker exec pki bash -c "cat > $SHARED/device-arbitrary-cmc.cfg << EOF
           dbdir=$SHARED/nssdb-testuser
           password=Secret.123
           tokenname=internal
           nickname=alternative-cert
           format=pkcs10
           numRequests=1
-          input=$SHARED/device-alt.p10
-          output=$SHARED/device-alt-cmc.req
+          input=$SHARED/device-arbitrary.p10
+          output=$SHARED/device-arbitrary-cmc.req
           EOF"
 
-          # Generate CMC request
-          docker exec pki CMCRequest $SHARED/device-alt-cmc.cfg
+          # Generate CMC request (arbitrary CSR, signed by fake subsystem cert)
+          docker exec pki CMCRequest $SHARED/device-arbitrary-cmc.cfg
 
-          # Submit with BasicAuth (no client cert in TLS)
-          docker exec pki curl -sS \
-              --cacert ca_signing.crt \
-              -u est-test-user:Secret.123 \
-              -H "Content-Type: application/pkcs7-mime; smime-type=CMC-request" \
-              --data-binary @$SHARED/device-alt-cmc.req \
-              https://pki.example.com:8443/.well-known/est/fullcmc \
-              -o $SHARED/device-alt-response.b64 \
-              -w 'HTTP Status: %{http_code}\n' || true
+          # Submit with BasicAuth (no client cert in TLS) and capture HTTP status
+          HTTP_STATUS=$(docker exec pki curl -sS \
+          --cacert ca_signing.crt \
+          -u est-test-user:Secret.123 \
+          -H "Content-Type: application/pkcs7-mime; smime-type=CMC-request" \
+          --data-binary @$SHARED/device-arbitrary-cmc.req \
+          https://pki.example.com:8443/.well-known/est/fullcmc \
+          -o $SHARED/device-arbitrary-response.b64 \
+          -w '%{http_code}')
 
-          # Check certificate database
-          docker exec pki pki ca-cert-find --name "Arbitrary Device" --status VALID > cert-find-output || true
-          cat cert-find-output
+          echo "HTTP Status: $HTTP_STATUS"
 
-          if grep -q "Arbitrary Device" cert-find-output; then
-            echo "ERROR: Arbitrary certificate enrolled"
+          # Verify request was rejected with HTTP 400
+          if [ "$HTTP_STATUS" != "400" ]; then
+            echo "ERROR: Expected HTTP 400, got HTTP $HTTP_STATUS"
             exit 1
           fi
 
-          echo "PASS: Arbitrary certificate not enrolled"
+          # Verify certificate was NOT issued
+          docker exec pki pki ca-cert-find --name "Arbitrary Device" --status VALID > arbitrary-cert-output
+          cat arbitrary-cert-output
 
-          # Check CMC response (informational)
-          docker exec pki CMCResponse -d $SHARED/nssdb-testuser -i $SHARED/device-alt-response.b64 2>&1 | tee cmc-output || true
+          if grep -q "Arbitrary Device" arbitrary-cert-output; then
+            echo "ERROR: Arbitrary certificate was issued (vulnerability exists!)"
+            exit 1
+          fi
+
+          echo "PASS: Arbitrary certificate request rejected (HTTP 400) and not issued"
+
+          # Decode and parse CMC response
+          docker exec pki AtoB $SHARED/device-arbitrary-response.b64 $SHARED/device-arbitrary-response.der
+          docker exec pki bash -c "CMCResponse -d $SHARED/nssdb-testuser -i $SHARED/device-arbitrary-response.der 2>&1 | tee $SHARED/arbitrary-cmc-output"
+
+      - name: Verify rejection reason in debug logs
+        run: |
+          # Extract CA debug logs
+          docker exec pki find /var/lib/pki/pki-tomcat/logs/ca -name "debug.*" -exec cat {} \; > ca-debug.log
+
+          # Assert that the rejection was due to the missing forwarded client certificate
+          if grep -qi "Missing forwarded end-user certificate" ca-debug.log || \
+            grep -qi "CMCAuthForEST.authenticate: Missing forwarded" ca-debug.log; then
+            echo "PASS: Debug logs confirm identity validation triggered rejection"
+            grep -i "missing forwarded" ca-debug.log || true
+          else
+            echo "ERROR: Debug logs do not show identity validation error"
+            echo "Full CA debug log:"
+            cat ca-debug.log
+            exit 1
+          fi
 
       - name: Check CA debug log
         if: always()
