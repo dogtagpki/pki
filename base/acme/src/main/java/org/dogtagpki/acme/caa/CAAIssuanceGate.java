@@ -5,8 +5,10 @@ package org.dogtagpki.acme.caa;
 
 import java.io.PrintWriter;
 import java.io.Writer;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -26,7 +28,8 @@ import java.util.stream.Collectors;
  * - enabled defaults to false. A disabled gate opens no DNS provider and skips
  *   validation; returning normally in this mode is not a CAA authorization.
  * - When enabled, issuerIdentifiers defines the intended authority's policy,
- *   dns.class selects its DNS provider, and dns.settings.* configures that provider.
+ *   optional limits.* values override the initial resource defaults, dns.class
+ *   selects its DNS provider, and dns.settings.* configures that provider.
  *   Initialization failures propagate instead of disabling checking. See
  *   CAADNSClient for the resolver trust contract.
  * - Reuse one gate for an issuer policy. It owns the validator and DNS client;
@@ -36,6 +39,10 @@ import java.util.stream.Collectors;
  * - check() sends the decision to the observer, then checks shutdown,
  *   interruption, outcome and approval freshness. An observed ALLOW can still
  *   be blocked by those checks or an observer exception.
+ * - Every observed closure throws CAAGateClosedException, including use after
+ *   close() and shutdown during an enabled or disabled attempt's preparation.
+ *   The host handles this lifecycle failure separately from CAA approval
+ *   refusals. It does not require a decision or imply a policy denial.
  * - Observers run on calling threads and must support concurrent requests.
  * - The host maps refusals into its protocol's response and submits only after
  *   retaining the SubmissionCheck returned by check(). After issuer preparation,
@@ -64,7 +71,10 @@ public final class CAAIssuanceGate implements AutoCloseable {
      */
     public static CAAIssuanceGate open(Properties properties, ClassLoader loader) throws DNSLookupException {
         validatePropertyTypes(properties);
-        Set<String> keys = Set.of("enabled", "issuerIdentifiers", "dns.class");
+        Set<String> keys = Set.of("enabled", "issuerIdentifiers",
+                "limits.totalTimeout", "limits.queryTimeout",
+                "limits.maxQueries", "limits.maxConcurrentChecks",
+                "dns.class");
         for (String key : properties.stringPropertyNames()) {
             if (!keys.contains(key) && !key.startsWith("dns.settings.")) {
                 throw DefaultCAAValidator.failure(DNSLookupException.Reason.CONFIGURATION, "Unknown CAA setting");
@@ -80,16 +90,17 @@ public final class CAAIssuanceGate implements AutoCloseable {
             return new CAAIssuanceGate(null);
         }
 
+        CAAPolicy.Limits limits = limits(properties);
         CAAPolicy policy;
 
         try {
             policy = new CAAPolicy(Arrays.stream(properties.getProperty("issuerIdentifiers", "").split(",", -1))
-                    .map(String::strip).collect(Collectors.toSet()));
+                    .map(String::strip).collect(Collectors.toSet()), limits);
         } catch (IllegalArgumentException e) {
             throw DefaultCAAValidator.failure(DNSLookupException.Reason.CONFIGURATION, "Invalid CAA issuer identifiers");
         }
 
-        var settings = new HashMap<String, String>();
+        Map<String, String> settings = new HashMap<>();
         for (String key : properties.stringPropertyNames()) {
             if (key.startsWith("dns.settings.")) {
                 settings.put(key.substring(13), properties.getProperty(key));
@@ -99,6 +110,49 @@ public final class CAAIssuanceGate implements AutoCloseable {
         CAADNSClient client = CAADNSClientLoader.open(properties.getProperty("dns.class", ""), loader,
                 new CAADNSClientProvider.Config(settings));
         return new CAAIssuanceGate(new DefaultCAAValidator(client, policy));
+    }
+
+    /**
+     * Reads optional millisecond timeout and positive count settings for an
+     * enabled gate. Absent values keep the defaults; malformed values prevent
+     * enabled initialization. Disabled gates do not parse these limit values.
+     */
+    private static CAAPolicy.Limits limits(Properties properties) throws DNSLookupException {
+        CAAPolicy.Limits defaults = CAAPolicy.DEFAULT_LIMITS;
+        try {
+            return new CAAPolicy.Limits(
+                    milliseconds(properties, "limits.totalTimeout", defaults.totalTimeout()),
+                    milliseconds(properties, "limits.queryTimeout", defaults.queryTimeout()),
+                    count(properties, "limits.maxQueries", defaults.maxQueries()),
+                    count(properties, "limits.maxConcurrentChecks", defaults.maxConcurrentChecks()));
+        } catch (IllegalArgumentException e) {
+            throw DefaultCAAValidator.failure(DNSLookupException.Reason.CONFIGURATION,
+                    "Invalid CAA limit: " + e.getMessage());
+        }
+    }
+
+    private static Duration milliseconds(Properties properties, String key, Duration fallback) {
+        String value = properties.getProperty(key);
+        if (value == null) {
+            return fallback;
+        }
+        try {
+            return Duration.ofMillis(Long.parseLong(value.strip()));
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(key, e);
+        }
+    }
+
+    private static int count(Properties properties, String key, int fallback) {
+        String value = properties.getProperty(key);
+        if (value == null) {
+            return fallback;
+        }
+        try {
+            return Integer.parseInt(value.strip());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(key, e);
+        }
     }
 
     public boolean isEnabled() {
@@ -112,7 +166,7 @@ public final class CAAIssuanceGate implements AutoCloseable {
      * to a deeper default, silently disabling enforcement.
      */
     private static void validatePropertyTypes(Properties properties) throws DNSLookupException {
-        for (var entry : properties.entrySet()) {
+        for (Map.Entry<Object, Object> entry : properties.entrySet()) {
             if (!(entry.getKey() instanceof String) || !(entry.getValue() instanceof String)) {
                 throw DefaultCAAValidator.failure(DNSLookupException.Reason.CONFIGURATION,
                         "CAA settings must be strings");
@@ -142,17 +196,20 @@ public final class CAAIssuanceGate implements AutoCloseable {
      * - Retain the returned guard while preparing the issuer request. Call run()
      *   immediately before each operation that can trigger signing, including
      *   approval of a pending request. A thrown exception must block that operation.
+     * - Checks are cooperative: shutdown after the final lifecycle check cannot
+     *   revoke work already handed to the issuer.
+     *
+     * @throws CAAGateClosedException if this call observes a closed gate,
+     *         before or after evaluation
+     * @throws CAAApprovalException if enabled evaluation refuses approval or
+     *         the caller is interrupted or the submission deadline has expired
      */
     public SubmissionCheck check(CAARequest request, Consumer<CAADecision> observer) throws CAAApprovalException {
-        if (closed.get()) {
-            throw new IllegalStateException("CAA issuance gate is closed");
-        }
+        checkOpen();
         if (validator == null) {
-            return () -> {
-                if (closed.get()) {
-                    throw new IllegalStateException("CAA issuance gate is closed");
-                }
-            };
+            // Return a guard that rechecks shutdown later at issuer handoff,
+            // even when CAA checking is disabled.
+            return this::checkOpen;
         }
         CAADecision decision = validator.validate(request);
         observer.accept(decision);
@@ -161,17 +218,34 @@ public final class CAAIssuanceGate implements AutoCloseable {
         return check;
     }
 
-    /** Used only for the request that produced this decision. Never persist or share across attempts. */
+    /**
+     * Used only for the request that produced this decision. Never persist or
+     * share across attempts.
+     *
+     * Every guard rechecks shutdown. Enabled guards also recheck the caller's
+     * interruption status and the original decision and submission deadline.
+     */
     @FunctionalInterface
     public interface SubmissionCheck {
+        /**
+         * Performs the final local checks before an operation that can sign.
+         *
+         * @throws CAAGateClosedException if the guard observes a closed gate,
+         *         whether CAA is enabled or disabled
+         * @throws CAAApprovalException if an enabled guard refuses approval
+         */
         void run() throws CAAApprovalException;
+    }
+
+    private void checkOpen() {
+        if (closed.get()) {
+            throw new CAAGateClosedException();
+        }
     }
 
     private void checkSubmission(CAADecision decision) throws CAAApprovalException {
         long now = nanoTime.getAsLong();
-        if (closed.get()) {
-            throw new CAAApprovalException(decision, RejectionReason.CLOSED);
-        }
+        checkOpen();
         if (Thread.currentThread().isInterrupted()) {
             throw new CAAApprovalException(decision, RejectionReason.CANCELLED);
         }
@@ -189,7 +263,8 @@ public final class CAAIssuanceGate implements AutoCloseable {
     }
 
     /**
-     * Separates evaluation failure from expiry, cancellation or shutdown.
+     * Separates evaluation failure from expiry or caller cancellation.
+     * Shutdown is reported through CAAGateClosedException instead.
      */
     public enum RejectionReason {
         // The validator returned DENY or ERROR; inspect its per-name reasons.
@@ -199,33 +274,7 @@ public final class CAAIssuanceGate implements AutoCloseable {
         EXPIRED,
 
         // The caller was interrupted before permission to submit was returned.
-        CANCELLED,
-
-        // The gate closed after evaluation and blocked submission.
-        CLOSED
+        CANCELLED
     }
 
-    /**
-     * Reports why the gate refused submission, retaining the evaluation decision.
-     * The consuming subsystem maps this refusal into its protocol's error response.
-     * A decision may say ALLOW while expiry, cancellation or shutdown blocks handoff.
-     */
-    public static final class CAAApprovalException extends Exception {
-        private static final long serialVersionUID = 1L;
-        private final CAADecision decision;
-        private final RejectionReason reason;
-
-        CAAApprovalException(CAADecision decision, RejectionReason reason) {
-            super("CAA authorization did not permit issuance");
-            this.decision = decision;
-            this.reason = reason;
-        }
-
-        public CAADecision decision() {
-            return decision;
-        }
-        public RejectionReason reason() {
-            return reason;
-        }
-    }
 }

@@ -19,7 +19,7 @@ public final class TestCAAIssuance {
 
     public static <T> T submit(CAAIssuanceGate gate, CAARequest request,
             Consumer<CAADecision> observer, Callable<T> submission) throws Exception {
-        var guard = gate.check(request, observer);
+        CAAIssuanceGate.SubmissionCheck guard = gate.check(request, observer);
         guard.run();
         return submission.call();
     }

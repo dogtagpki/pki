@@ -30,7 +30,7 @@ import org.junit.jupiter.api.Test;
  * policy, DNS evidence and decisions through the CAA feature. These checks
  * protect the boundaries between the consuming subsystem, DNS adapter and
  * policy engine: inputs retain their intended meaning, copied data cannot be
- * changed by callers, and contradictory evidence or decisions are rejected.
+ * changed by callers, and structurally contradictory reports are rejected.
  * Policy evaluation is covered separately by DefaultCAAValidatorTest.
  */
 public class CAAContractsTest {
@@ -51,6 +51,22 @@ public class CAAContractsTest {
     }
 
     /**
+     * Keep the documented defaults for the convenience constructor and retain
+     * explicit limits supplied by a host that has calibrated them.
+     */
+    @Test
+    void policiesUseDefaultOrConfiguredLimits() {
+        CAAPolicy defaults = new CAAPolicy(Set.of("ca.example"));
+        assertEquals(CAAPolicy.DEFAULT_LIMITS, defaults.limits());
+
+        CAAPolicy.Limits custom = new CAAPolicy.Limits(
+                Duration.ofSeconds(2), Duration.ofMillis(250), 64, 4);
+        assertEquals(custom, new CAAPolicy(Set.of("ca.example"), custom).limits());
+        assertThrows(NullPointerException.class,
+                () -> new CAAPolicy(Set.of("ca.example"), null));
+    }
+
+    /**
      * Try empty policies and issuer values containing URL, wildcard, Unicode or
      * invalid DNS syntax. Construction must reject them before any DNS lookup.
      */
@@ -65,7 +81,7 @@ public class CAAContractsTest {
     }
 
     /**
-     * Exercise both timeout fields at their representable nanosecond boundary.
+     * Exercise timeout fields at their representable nanosecond boundary.
      * Zero, negative and overflowing durations must fail during construction.
      */
     @Test
@@ -73,12 +89,25 @@ public class CAAContractsTest {
         Duration valid = Duration.ofSeconds(1);
         Duration maximum = Duration.ofNanos(Long.MAX_VALUE);
 
-        assertEquals(maximum, new CAAPolicy.Limits(maximum, valid, 1, 1).totalTimeout());
+        assertEquals(maximum, new CAAPolicy.Limits(valid, maximum, 1, 1).queryTimeout());
 
         for (Duration invalid : List.of(Duration.ZERO, Duration.ofNanos(-1), maximum.plusNanos(1))) {
             assertThrows(IllegalArgumentException.class, () -> new CAAPolicy.Limits(invalid, valid, 1, 1));
             assertThrows(IllegalArgumentException.class, () -> new CAAPolicy.Limits(valid, invalid, 1, 1));
         }
+    }
+
+    /** Total time also bounds retained approval, independently of DNS TTLs. */
+    @Test
+    void totalTimeoutCannotExceedEightHours() {
+        Duration maximum = Duration.ofHours(8);
+        Duration queryTimeout = Duration.ofSeconds(1);
+
+        for (Duration allowed : List.of(maximum.minusNanos(1), maximum)) {
+            assertEquals(allowed, new CAAPolicy.Limits(allowed, queryTimeout, 1, 1).totalTimeout());
+        }
+        assertThrows(IllegalArgumentException.class,
+                () -> new CAAPolicy.Limits(maximum.plusNanos(1), queryTimeout, 1, 1));
     }
 
     /**
@@ -289,7 +318,7 @@ public class CAAContractsTest {
      */
     @Test
     void rejectsSecureLookupWithUnauthenticatedObservation() {
-        var record = new CAADNSClient.CAARecord(NAME, 60, 0, "issue", new byte[0]);
+        CAADNSClient.CAARecord record = new CAADNSClient.CAARecord(NAME, 60, 0, "issue", new byte[0]);
         assertThrows(IllegalArgumentException.class, () -> new CAADNSClient.LookupResult(
                 NAME, CAADNSClient.LookupKind.RRSET, List.of(record),
                 CAADNSClient.ValidationStatus.SECURE, List.of(observation(false))));
@@ -304,8 +333,8 @@ public class CAAContractsTest {
         CAADNSClient.ResponseObservation response = observation(true);
         assertTrue(response.authenticatedData());
 
-        var record = new CAADNSClient.CAARecord(NAME, 60, 0, "issue", new byte[0]);
-        var result = new CAADNSClient.LookupResult(NAME, CAADNSClient.LookupKind.RRSET,
+        CAADNSClient.CAARecord record = new CAADNSClient.CAARecord(NAME, 60, 0, "issue", new byte[0]);
+        CAADNSClient.LookupResult result = new CAADNSClient.LookupResult(NAME, CAADNSClient.LookupKind.RRSET,
                 List.of(record), CAADNSClient.ValidationStatus.UNTRUSTED, List.of(response));
         assertEquals(CAADNSClient.ValidationStatus.UNTRUSTED, result.assurance());
     }
@@ -315,7 +344,7 @@ public class CAAContractsTest {
      */
     @Test
     void acceptsUnclassifiedDelegatedEvidence() {
-        var result = new CAADNSClient.LookupResult(NAME, CAADNSClient.LookupKind.ABSENT,
+        CAADNSClient.LookupResult result = new CAADNSClient.LookupResult(NAME, CAADNSClient.LookupKind.ABSENT,
                 List.of(), CAADNSClient.ValidationStatus.UNCLASSIFIED, List.of(observation(false)));
         assertEquals(CAADNSClient.ValidationStatus.UNCLASSIFIED, result.assurance());
     }
@@ -354,8 +383,8 @@ public class CAAContractsTest {
     @Test
     void rejectsRrsetWithMixedOwners() {
         DNSDomainName target = new DNSDomainName("target.test.");
-        var first = new CAADNSClient.CAARecord(NAME, 60, 0, "issue", new byte[0]);
-        var second = new CAADNSClient.CAARecord(target, 60, 0, "issue", new byte[0]);
+        CAADNSClient.CAARecord first = new CAADNSClient.CAARecord(NAME, 60, 0, "issue", new byte[0]);
+        CAADNSClient.CAARecord second = new CAADNSClient.CAARecord(target, 60, 0, "issue", new byte[0]);
         assertThrows(IllegalArgumentException.class, () -> new CAADNSClient.LookupResult(
                 NAME, CAADNSClient.LookupKind.RRSET, List.of(first, second),
                 CAADNSClient.ValidationStatus.UNCLASSIFIED, List.of(observation(false))));
@@ -462,8 +491,8 @@ public class CAAContractsTest {
     @Test
     void caaRecordEqualityUsesAllFieldsAndValueContents() {
         byte[] bytes = "ca.example".getBytes(StandardCharsets.US_ASCII);
-        var original = new CAADNSClient.CAARecord(NAME, 60, 0, "issue", bytes);
-        var copy = new CAADNSClient.CAARecord(original.owner(), original.ttlSeconds(),
+        CAADNSClient.CAARecord original = new CAADNSClient.CAARecord(NAME, 60, 0, "issue", bytes);
+        CAADNSClient.CAARecord copy = new CAADNSClient.CAARecord(original.owner(), original.ttlSeconds(),
                 original.flags(), original.tag(), original.value());
         bytes[0] = 'x';
         copy.value()[0] = 'y';
@@ -472,7 +501,7 @@ public class CAAContractsTest {
         assertEquals(1, new HashSet<>(List.of(original, copy)).size());
 
         // Each component participates in equality independently.
-        for (var changed : List.of(
+        for (CAADNSClient.CAARecord changed : List.of(
                 new CAADNSClient.CAARecord(new DNSDomainName("other.test."), 60, 0, "issue", original.value()),
                 new CAADNSClient.CAARecord(NAME, 61, 0, "issue", original.value()),
                 new CAADNSClient.CAARecord(NAME, 60, 128, "issue", original.value()),
@@ -480,153 +509,43 @@ public class CAAContractsTest {
                 new CAADNSClient.CAARecord(NAME, 60, 0, "issue", new byte[] {0}))) {
             assertFalse(original.equals(changed));
         }
-        var observation = observation(false);
-        var first = new CAADNSClient.LookupResult(NAME, CAADNSClient.LookupKind.RRSET,
+        CAADNSClient.ResponseObservation observation = observation(false);
+        CAADNSClient.LookupResult first = new CAADNSClient.LookupResult(NAME, CAADNSClient.LookupKind.RRSET,
                 List.of(original), CAADNSClient.ValidationStatus.UNCLASSIFIED, List.of(observation));
-        var second = new CAADNSClient.LookupResult(NAME, CAADNSClient.LookupKind.RRSET,
+        CAADNSClient.LookupResult second = new CAADNSClient.LookupResult(NAME, CAADNSClient.LookupKind.RRSET,
                 List.of(copy), CAADNSClient.ValidationStatus.UNCLASSIFIED, List.of(observation));
         assertEquals(first, second);
         assertEquals(first.hashCode(), second.hashCode());
     }
 
-    /** Applicable issuance properties require a policy decision even when their values are empty. */
+    /** Selection metadata must describe the final lookup even when it reports no restriction. */
     @Test
-    void noRestrictionRequiresNonrestrictiveSelectedPolicy() {
-        for (boolean wildcard : List.of(false, true)) {
-            var name = new CAARequest.CertificateName(NAME, wildcard);
-            for (String tag : List.of("issue", "ISSUE", "issuewild", "ISSUEWILD", "iodef", "unknown")) {
-                var record = new CAADNSClient.CAARecord(NAME, 60, 0, tag,
-                        ";".getBytes(StandardCharsets.US_ASCII));
-                var lookup = new CAADNSClient.LookupResult(NAME, CAADNSClient.LookupKind.RRSET,
-                        List.of(record), CAADNSClient.ValidationStatus.UNCLASSIFIED, List.of(observation(false)));
-                boolean restricted = tag.equalsIgnoreCase("issue")
-                        || wildcard && tag.equalsIgnoreCase("issuewild");
-                if (restricted) {
-                    assertThrows(IllegalArgumentException.class, () -> new CAADecision.NameDecision(name,
-                            CAADecision.Reason.NO_RESTRICTION,
-                            Optional.of(NAME), List.of(lookup), Optional.empty()), tag);
-                } else {
-                    var decision = new CAADecision.NameDecision(name,
-                            CAADecision.Reason.NO_RESTRICTION, Optional.of(NAME), List.of(lookup), Optional.empty());
-                    assertEquals(CAADecision.Outcome.ALLOW, decision.outcome());
-                }
-            }
+    void unrestrictedApprovalRequiresConsistentSelectionMetadata() {
+        CAARequest.CertificateName name = new CAARequest.CertificateName(NAME, false);
+        CAADNSClient.LookupResult grant = grantLookup(NAME);
+        for (Optional<DNSDomainName> owner : List.of(Optional.<DNSDomainName>empty(),
+                Optional.of(new DNSDomainName("other.test.")))) {
+            assertThrows(IllegalArgumentException.class, () -> new CAADecision.NameDecision(name,
+                    CAADecision.Reason.NO_RESTRICTION, owner, List.of(grant), Optional.empty()));
         }
+        assertThrows(IllegalArgumentException.class, () -> new CAADecision.NameDecision(name,
+                CAADecision.Reason.NO_RESTRICTION, Optional.of(NAME), completeAbsence(), Optional.empty()));
     }
 
-    /** Absence requires every original parent through the TLD; the first RRset ends discovery. */
+    /** Failed attempts retain untrusted observations as diagnostics rather than authorization. */
     @Test
-    void approvalsRequireCompleteOrderedDiscovery() {
-        var leaf = lookup(NAME, CAADNSClient.LookupKind.ABSENT);
-        var parent = absence(new DNSDomainName("example.test."));
-        var tld = absence(new DNSDomainName("test."));
-        var grant = grantLookup(NAME);
-        for (var incomplete : List.of(List.of(leaf), List.of(leaf, tld),
-                List.of(parent, tld), List.of(leaf, leaf, parent, tld), List.of(grant, parent, tld))) {
-            assertThrows(IllegalArgumentException.class, () -> approved(false, CAADecision.Reason.NO_RESTRICTION,
-                    incomplete), incomplete.toString());
-        }
-        assertEquals(CAADecision.Outcome.ALLOW,
-                approved(false, CAADecision.Reason.NO_RESTRICTION, completeAbsence()).outcome());
-        assertEquals(CAADecision.Outcome.ALLOW,
-                approved(false, CAADecision.Reason.ISSUER_AUTHORIZED, List.of(grant)).outcome());
-    }
-
-    /** Unknown critical properties block both approval reasons; recognized reporting properties remain valid. */
-    @Test
-    void approvalReasonsRejectUnknownCriticalProperties() {
-        for (var reason : List.of(CAADecision.Reason.NO_RESTRICTION, CAADecision.Reason.ISSUER_AUTHORIZED)) {
-            for (int flags : List.of(0, 1, 128)) {
-                var records = new ArrayList<CAADNSClient.CAARecord>();
-                records.add(new CAADNSClient.CAARecord(NAME, 60, flags, "UNKNOWN", new byte[0]));
-                if (reason == CAADecision.Reason.ISSUER_AUTHORIZED) {
-                    records.addAll(grantLookup(NAME).records());
-                }
-                var lookup = rrset(records);
-                if (flags == 128) {
-                    assertThrows(IllegalArgumentException.class, () -> approved(false, reason, List.of(lookup)));
-                } else {
-                    assertEquals(CAADecision.Outcome.ALLOW, approved(false, reason, List.of(lookup)).outcome());
-                }
-            }
-        }
-        var iodef = new CAADNSClient.CAARecord(NAME, 60, 128, "IODEF", new byte[0]);
-        assertEquals(CAADecision.Outcome.ALLOW, approved(false, CAADecision.Reason.NO_RESTRICTION,
-                List.of(rrset(List.of(iodef)))).outcome());
-    }
-
-    /** issuewild alone applies to a wildcard; ordinary names remain unrestricted by it. */
-    @Test
-    void issuerAuthorizationRequiresApplicableProperties() {
-        var wildcardOnly = rrset(List.of(new CAADNSClient.CAARecord(NAME, 60, 0, "ISSUEWILD", new byte[0])));
-        assertThrows(IllegalArgumentException.class, () -> approved(false,
-                CAADecision.Reason.ISSUER_AUTHORIZED, List.of(wildcardOnly)));
-        assertEquals(CAADecision.Outcome.ALLOW, approved(false, CAADecision.Reason.NO_RESTRICTION,
-                List.of(wildcardOnly)).outcome());
-        assertEquals(CAADecision.Outcome.ALLOW, approved(true, CAADecision.Reason.ISSUER_AUTHORIZED,
-                List.of(wildcardOnly)).outcome());
-        var reportingOnly = rrset(List.of(new CAADNSClient.CAARecord(NAME, 60, 0, "iodef", new byte[0])));
-        assertThrows(IllegalArgumentException.class, () -> approved(true,
-                CAADecision.Reason.ISSUER_AUTHORIZED, List.of(reportingOnly)));
-    }
-
-    /** An AD bit cannot repair untrusted leaf, parent, or alias observations in an approval. */
-    @Test
-    void approvalsRequireTrustedEvidenceAcrossAllDiscovery() {
-        var trusted = observation(false);
-        var untrusted = observation(true);
-        var grant = grantLookup(NAME);
-        for (var responses : List.of(List.of(untrusted), List.of(untrusted, trusted), List.of(trusted, untrusted))) {
-            var result = new CAADNSClient.LookupResult(NAME, CAADNSClient.LookupKind.RRSET,
-                    grant.records(), CAADNSClient.ValidationStatus.UNTRUSTED, responses);
-            assertThrows(IllegalArgumentException.class,
-                    () -> approved(false, CAADecision.Reason.ISSUER_AUTHORIZED, List.of(result)));
-        }
-        // A trusted leaf cannot hide an untrusted parent or TLD absence.
-        for (int position = 0; position < completeAbsence().size(); position++) {
-            var discovery = new ArrayList<>(completeAbsence());
-            var original = discovery.get(position);
-            var badResponse = new CAADNSClient.ResponseObservation("fixture", original.candidate(), 0, true,
-                    "fixture", Optional.empty());
-            discovery.set(position, new CAADNSClient.LookupResult(original.candidate(),
-                    original.kind(), List.of(), CAADNSClient.ValidationStatus.UNTRUSTED, List.of(badResponse)));
-            assertThrows(IllegalArgumentException.class,
-                    () -> approved(false, CAADecision.Reason.NO_RESTRICTION, discovery));
-        }
-        DNSDomainName target = new DNSDomainName("target.test.");
-        var aliased = grantLookup(target);
-        var untrustedTarget = new CAADNSClient.ResponseObservation("fixture", target, 0, true,
-                "fixture", Optional.empty());
-        var aliasLookup = new CAADNSClient.LookupResult(NAME, CAADNSClient.LookupKind.RRSET,
-                aliased.records(), CAADNSClient.ValidationStatus.UNTRUSTED,
-                List.of(trusted, untrustedTarget));
-        Instant now = Instant.now();
-        assertThrows(IllegalArgumentException.class, () -> new CAADecision(
-                List.of(approved(false, CAADecision.Reason.ISSUER_AUTHORIZED, List.of(aliasLookup))), now, now, 0));
-        var failed = new CAADecision.NameDecision(new CAARequest.CertificateName(NAME, false),
+    void failuresRetainUntrustedDiagnosticObservations() {
+        CAADNSClient.ResponseObservation response = observation(true);
+        CAADecision.NameDecision failed = new CAADecision.NameDecision(
+                new CAARequest.CertificateName(NAME, false),
                 CAADecision.Reason.DNS_FAILURE, Optional.empty(), List.of(),
                 Optional.of(new DNSLookupException.Failure(DNSLookupException.Reason.VALIDATION_FAILURE,
-                        "untrusted response", List.of(untrusted))));
-        assertEquals(List.of(untrusted), failed.failure().orElseThrow().partialObservations());
-    }
-
-    private static CAADecision.NameDecision approved(boolean wildcard, CAADecision.Reason reason,
-            List<CAADNSClient.LookupResult> discovery) {
-        var last = discovery.get(discovery.size() - 1);
-        var owner = last.kind() == CAADNSClient.LookupKind.RRSET
-                ? Optional.of(last.records().get(0).owner()) : Optional.<DNSDomainName>empty();
-        return new CAADecision.NameDecision(new CAARequest.CertificateName(NAME, wildcard),
-                reason, owner, discovery, Optional.empty());
-    }
-
-    private static CAADNSClient.LookupResult rrset(List<CAADNSClient.CAARecord> records) {
-        DNSDomainName owner = records.get(0).owner();
-        return new CAADNSClient.LookupResult(NAME, CAADNSClient.LookupKind.RRSET, records,
-                CAADNSClient.ValidationStatus.UNCLASSIFIED, List.of(observation(owner)));
+                        "untrusted response", List.of(response))));
+        assertEquals(List.of(response), failed.failure().orElseThrow().partialObservations());
     }
 
     private static CAADNSClient.LookupResult absence(DNSDomainName name) {
-        var response = new CAADNSClient.ResponseObservation("fixture", name, 0, false,
+        CAADNSClient.ResponseObservation response = new CAADNSClient.ResponseObservation("fixture", name, 0, false,
                 "fixture", Optional.empty());
         return new CAADNSClient.LookupResult(name, CAADNSClient.LookupKind.ABSENT,
                 List.of(), CAADNSClient.ValidationStatus.UNCLASSIFIED, List.of(response));

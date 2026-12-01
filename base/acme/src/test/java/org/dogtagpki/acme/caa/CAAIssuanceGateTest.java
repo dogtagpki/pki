@@ -5,7 +5,6 @@ package org.dogtagpki.acme.caa;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -23,6 +22,7 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -66,6 +66,8 @@ class CAAIssuanceGateTest {
         properties.setProperty("dns.class", "not.installed.Provider");
         properties.setProperty("issuerIdentifiers", "not an issuer");
         properties.setProperty("dns.settings.not-supported", "private-value");
+        properties.setProperty("limits.totalTimeout", "not-a-number");
+        properties.setProperty("limits.maxQueries", "0");
 
         try (CAAIssuanceGate gate = CAAIssuanceGate.open(properties, getClass().getClassLoader())) {
             String result = TestCAAIssuance.submit(gate, null,
@@ -83,7 +85,7 @@ class CAAIssuanceGateTest {
      */
     @Test
     void misspelledAndLegacySettingsFailBeforeOpeningAProvider() {
-        for (String key : List.of("enabeld", "validationMode", "version", "params.accept", "dns.server")) {
+        for (String key : List.of("enabeld", "validationMode", "version", "params.accept", "dns.server", "limits.unknown")) {
             Properties properties = properties();
             properties.setProperty(key, "value");
             if (key.equals("enabeld")) {
@@ -109,6 +111,7 @@ class CAAIssuanceGateTest {
                 new InvalidSetting("issuerIdentifiers", 123),
                 new InvalidSetting("dns.class", 123),
                 new InvalidSetting("dns.settings.port", 1053),
+                new InvalidSetting("limits.maxQueries", 64),
                 new InvalidSetting("unknown", Boolean.FALSE),
                 new InvalidSetting(123, "value"));
 
@@ -188,6 +191,62 @@ class CAAIssuanceGateTest {
     }
 
     /**
+     * Accept explicit resource limits and apply the query cap to one attempt.
+     * Two independent names need two queries, so the second name must fail.
+     */
+    @Test
+    void configuredQueryLimitAppliesAcrossNames() throws Exception {
+        Properties properties = properties();
+        properties.setProperty("limits.totalTimeout", "2500");
+        properties.setProperty("limits.queryTimeout", "250");
+        properties.setProperty("limits.maxQueries", "1");
+        properties.setProperty("limits.maxConcurrentChecks", "2");
+        DNSDomainName other = new DNSDomainName("other.example.net.");
+        CAARequest request = new CAARequest(List.of(
+                new CAARequest.CertificateName(NAME, false),
+                new CAARequest.CertificateName(other, false)), Map.of());
+
+        try (CAAIssuanceGate gate = CAAIssuanceGate.open(properties, getClass().getClassLoader())) {
+            CAAApprovalException failure = assertThrows(
+                    CAAApprovalException.class,
+                    () -> gate.check(request, decision -> {}));
+
+            assertEquals(CAADecision.Outcome.ERROR, failure.decision().outcome());
+            assertEquals(CAADecision.Reason.ISSUER_AUTHORIZED,
+                    failure.decision().names().get(0).reason());
+            assertEquals(DNSLookupException.Reason.LIMIT_EXCEEDED,
+                    failure.decision().names().get(1).failure().orElseThrow().reason());
+            assertEquals(1, TestDNSProvider.lookups.get());
+        }
+        assertEquals(1, TestDNSProvider.opens.get());
+    }
+
+    /**
+     * Reject malformed timeout and count values before opening a provider.
+     */
+    @Test
+    void malformedLimitsFailBeforeOpeningProvider() {
+        for (Map.Entry<String, String> setting : List.of(
+                Map.entry("limits.totalTimeout", "not-a-number"),
+                Map.entry("limits.queryTimeout", ""),
+                Map.entry("limits.maxQueries", "0"),
+                Map.entry("limits.maxConcurrentChecks", "-1"),
+                Map.entry("limits.maxQueries", "2147483648"),
+                Map.entry("limits.totalTimeout", "28800001"),
+                Map.entry("limits.totalTimeout", "9223372036854775807"))) {
+            Properties properties = properties();
+            properties.setProperty(setting.getKey(), setting.getValue());
+
+            DNSLookupException error = assertThrows(DNSLookupException.class,
+                    () -> CAAIssuanceGate.open(properties, getClass().getClassLoader()),
+                    setting.toString());
+            assertEquals(DNSLookupException.Reason.CONFIGURATION,
+                    error.failure().reason(), setting.toString());
+        }
+        assertEquals(0, TestDNSProvider.opens.get());
+    }
+
+    /**
      * Configure two issuer identifiers and namespaced adapter settings. Verify
      * that settings are copied, the prefix is removed, and the alternate issuer grants.
      */
@@ -248,7 +307,7 @@ class CAAIssuanceGateTest {
         List<String> events = new ArrayList<>();
 
         try (CAAIssuanceGate gate = CAAIssuanceGate.open(properties(), getClass().getClassLoader())) {
-            CAAIssuanceGate.CAAApprovalException error = assertThrows(CAAIssuanceGate.CAAApprovalException.class,
+            CAAApprovalException error = assertThrows(CAAApprovalException.class,
                     () -> TestCAAIssuance.submit(gate, request, decision -> {
                         events.add("observe");
                         assertEquals(names, decision.names().stream().map(CAADecision.NameDecision::name).toList());
@@ -295,8 +354,8 @@ class CAAIssuanceGateTest {
         AtomicInteger submissions = new AtomicInteger();
         try (CAAIssuanceGate gate = CAAIssuanceGate.open(properties(), getClass().getClassLoader())) {
             try {
-                CAAIssuanceGate.CAAApprovalException error = assertThrows(
-                        CAAIssuanceGate.CAAApprovalException.class,
+                CAAApprovalException error = assertThrows(
+                        CAAApprovalException.class,
                         () -> TestCAAIssuance.submit(gate, REQUEST,
                                 decision -> Thread.currentThread().interrupt(), submissions::incrementAndGet));
 
@@ -318,13 +377,14 @@ class CAAIssuanceGateTest {
     void submissionUsesTheOriginalAttemptDeadline() throws Exception {
         MutableClock clock = new MutableClock();
         try (CAAIssuanceGate gate = timedGate(clock)) {
-            var check = gate.check(REQUEST, decision -> clock.elapsedNanos += Duration.ofSeconds(4).toNanos());
+            CAAIssuanceGate.SubmissionCheck check =
+                    gate.check(REQUEST, decision -> clock.elapsedNanos += Duration.ofSeconds(4).toNanos());
             check.run();
             clock.elapsedNanos += Duration.ofSeconds(1).toNanos();
             assertEquals(CAAIssuanceGate.RejectionReason.EXPIRED,
-                    assertThrows(CAAIssuanceGate.CAAApprovalException.class, check::run).reason());
+                    assertThrows(CAAApprovalException.class, check::run).reason());
             gate.check(REQUEST, decision -> {}).run();
-            var expired = assertThrows(CAAIssuanceGate.CAAApprovalException.class, () ->
+            CAAApprovalException expired = assertThrows(CAAApprovalException.class, () ->
                     gate.check(REQUEST, decision -> clock.elapsedNanos += Duration.ofSeconds(5).toNanos()));
             assertEquals(CAAIssuanceGate.RejectionReason.EXPIRED, expired.reason());
         }
@@ -334,14 +394,14 @@ class CAAIssuanceGateTest {
     @Test
     void checkThenSubmitHelperRejectsExpiryBeforeTheCallback() throws Exception {
         MutableClock clock = new MutableClock();
-        var validator = new DefaultCAAValidator(new TestDNSProvider(),
+        DefaultCAAValidator validator = new DefaultCAAValidator(new TestDNSProvider(),
                 new CAAPolicy(Set.of("ca.example")), clock, () -> clock.elapsedNanos);
-        try (var gate = new CAAIssuanceGate(validator, () -> {
+        try (CAAIssuanceGate gate = new CAAIssuanceGate(validator, () -> {
             long sample = clock.elapsedNanos;
             clock.elapsedNanos += Duration.ofSeconds(5).toNanos();
             return sample;
         })) {
-            var error = assertThrows(CAAIssuanceGate.CAAApprovalException.class,
+            CAAApprovalException error = assertThrows(CAAApprovalException.class,
                     () -> TestCAAIssuance.submit(gate, REQUEST, decision -> {},
                             () -> fail("Expired attempt reached the issuer")));
             assertEquals(CAAIssuanceGate.RejectionReason.EXPIRED, error.reason());
@@ -353,11 +413,12 @@ class CAAIssuanceGateTest {
     void shutdownDuringFinalElapsedReadBlocksSubmission() throws Exception {
         MutableClock clock = new MutableClock();
         try (CAAIssuanceGate gate = timedGate(clock)) {
-            var error = assertThrows(CAAIssuanceGate.CAAApprovalException.class,
-                    () -> TestCAAIssuance.submit(gate, REQUEST, decision -> clock.onElapsedRead = gate::close,
+            assertThrows(CAAGateClosedException.class,
+                    () -> TestCAAIssuance.submit(gate, REQUEST, decision -> {
+                        assertEquals(CAADecision.Outcome.ALLOW, decision.outcome());
+                        clock.onElapsedRead = gate::close;
+                    },
                             () -> fail("Submitted after shutdown")));
-            assertEquals(CAAIssuanceGate.RejectionReason.CLOSED, error.reason());
-            assertEquals(CAADecision.Outcome.ALLOW, error.decision().outcome());
         }
     }
 
@@ -366,7 +427,7 @@ class CAAIssuanceGateTest {
     void interruptionDuringFinalElapsedReadBlocksSubmission() throws Exception {
         MutableClock clock = new MutableClock();
         try (CAAIssuanceGate gate = timedGate(clock)) {
-            var error = assertThrows(CAAIssuanceGate.CAAApprovalException.class,
+            CAAApprovalException error = assertThrows(CAAApprovalException.class,
                     () -> TestCAAIssuance.submit(gate, REQUEST,
                             decision -> clock.onElapsedRead = Thread.currentThread()::interrupt,
                             () -> fail("Interrupted caller submitted")));
@@ -421,13 +482,16 @@ class CAAIssuanceGateTest {
      */
     @Test
     void closeDuringObservationBlocksSubmissionAndClosesTheClientOnce() throws Exception {
+        AtomicReference<CAADecision> observed = new AtomicReference<>();
         try (CAAIssuanceGate gate = CAAIssuanceGate.open(properties(), getClass().getClassLoader())) {
-            CAAIssuanceGate.CAAApprovalException error = assertThrows(CAAIssuanceGate.CAAApprovalException.class,
+            assertThrows(CAAGateClosedException.class,
                     () -> TestCAAIssuance.submit(gate, REQUEST,
-                            decision -> gate.close(), () -> fail("Closed gate submitted")));
+                            decision -> {
+                                observed.set(decision);
+                                gate.close();
+                            }, () -> fail("Closed gate submitted")));
 
-            assertEquals(CAADecision.Outcome.ALLOW, error.decision().outcome());
-            assertEquals(CAAIssuanceGate.RejectionReason.CLOSED, error.reason());
+            assertEquals(CAADecision.Outcome.ALLOW, observed.get().outcome());
             gate.close();
 
             assertEquals(1, TestDNSProvider.closes.get());
@@ -435,17 +499,51 @@ class CAAIssuanceGateTest {
         assertEquals(1, TestDNSProvider.closes.get());
     }
 
+    /** Shutdown during DNS remains a lifecycle failure even when evaluation records cancellation. */
+    @Test
+    void closeDuringDnsUsesTheSameLifecycleException() throws Exception {
+        AtomicReference<CAADecision> observed = new AtomicReference<>();
+        try (CAAIssuanceGate gate = CAAIssuanceGate.open(properties(), getClass().getClassLoader())) {
+            TestDNSProvider.onLookup = gate::close;
+            assertThrows(CAAGateClosedException.class,
+                    () -> TestCAAIssuance.submit(gate, REQUEST, observed::set,
+                            () -> fail("Shutdown during DNS permitted submission")));
+            assertEquals(CAADecision.Outcome.ERROR, observed.get().outcome());
+            assertEquals(1, TestDNSProvider.lookups.get());
+            assertEquals(1, TestDNSProvider.closes.get());
+        }
+    }
+
+    /** An enabled guard retained across issuer preparation detects completed shutdown on every call. */
+    @Test
+    void enabledGuardRejectsShutdownBeforeIssuerHandoff() throws Exception {
+        try (CAAIssuanceGate gate = CAAIssuanceGate.open(properties(), getClass().getClassLoader())) {
+            CAAIssuanceGate.SubmissionCheck guard = gate.check(REQUEST, decision -> {});
+            gate.close();
+            Thread.currentThread().interrupt();
+            try {
+                assertThrows(CAAGateClosedException.class, guard::run);
+                assertThrows(CAAGateClosedException.class, guard::run);
+                assertTrue(Thread.currentThread().isInterrupted());
+                assertEquals(1, TestDNSProvider.lookups.get());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+    }
+
     /** Disabled guards still honor shutdown after preparation, while leaving interruption to the host. */
     @Test
     void disabledGuardRechecksShutdownWithoutCallingDnsOrObserver() throws Exception {
-        try (var gate = CAAIssuanceGate.open(new Properties(), getClass().getClassLoader())) {
-            var guard = gate.check(null, decision -> fail("Disabled gate invoked observer"));
+        try (CAAIssuanceGate gate = CAAIssuanceGate.open(new Properties(), getClass().getClassLoader())) {
+            CAAIssuanceGate.SubmissionCheck guard =
+                    gate.check(null, decision -> fail("Disabled gate invoked observer"));
             Thread.currentThread().interrupt();
             try {
                 guard.run();
                 assertTrue(Thread.currentThread().isInterrupted());
                 gate.close();
-                assertThrows(IllegalStateException.class, guard::run);
+                assertThrows(CAAGateClosedException.class, guard::run);
                 assertTrue(Thread.currentThread().isInterrupted());
                 assertEquals(0, TestDNSProvider.opens.get());
                 assertEquals(0, TestDNSProvider.lookups.get());
@@ -456,18 +554,23 @@ class CAAIssuanceGateTest {
     }
 
     /**
-     * Close a disabled gate, then try submission. Even a disabled gate must
-     * reject use after shutdown instead of bypassing its lifecycle checks.
+     * Enabled and disabled gates reject use after shutdown with the same type,
+     * without consulting DNS, invoking the observer or reaching submission.
      */
     @Test
-    void closingADisabledGateDoesNotEnableAnIssuanceBypass() throws Exception {
-        try (CAAIssuanceGate gate = CAAIssuanceGate.open(new Properties(), getClass().getClassLoader())) {
-            gate.close();
+    void closedGatesRejectSubmissionBeforeAnyEvaluation() throws Exception {
+        for (boolean enabled : List.of(false, true)) {
+            Properties properties = properties();
+            properties.setProperty("enabled", Boolean.toString(enabled));
+            try (CAAIssuanceGate gate = CAAIssuanceGate.open(properties, getClass().getClassLoader())) {
+                gate.close();
 
-            assertThrows(IllegalStateException.class,
-                    () -> TestCAAIssuance.submit(gate, null,
-                            decision -> fail("Closed gate observed CAA"),
-                            () -> fail("Closed disabled gate submitted")));
+                assertThrows(CAAGateClosedException.class,
+                        () -> TestCAAIssuance.submit(gate, null,
+                                decision -> fail("Closed gate observed CAA"),
+                                () -> fail("Closed gate submitted")));
+                assertEquals(0, TestDNSProvider.lookups.get());
+            }
         }
     }
 
@@ -532,14 +635,14 @@ class CAAIssuanceGateTest {
 
             TestDNSProvider.issuer = ";";
 
-            CAAIssuanceGate.CAAApprovalException denial = assertThrows(CAAIssuanceGate.CAAApprovalException.class,
+            CAAApprovalException denial = assertThrows(CAAApprovalException.class,
                     () -> TestCAAIssuance.submit(gate, REQUEST, observer, submissions::incrementAndGet));
             assertEquals(CAADecision.Outcome.DENY, denial.decision().outcome());
             assertEquals(CAAIssuanceGate.RejectionReason.EVALUATION, denial.reason());
 
             TestDNSProvider.error = true;
 
-            CAAIssuanceGate.CAAApprovalException failure = assertThrows(CAAIssuanceGate.CAAApprovalException.class,
+            CAAApprovalException failure = assertThrows(CAAApprovalException.class,
                     () -> TestCAAIssuance.submit(gate, REQUEST, observer, submissions::incrementAndGet));
             assertEquals(CAADecision.Outcome.ERROR, failure.decision().outcome());
             assertEquals(CAAIssuanceGate.RejectionReason.EVALUATION, failure.reason());
@@ -547,7 +650,7 @@ class CAAIssuanceGateTest {
             assertEquals(3, TestDNSProvider.lookups.get());
             gate.close();
 
-            assertThrows(IllegalStateException.class,
+            assertThrows(CAAGateClosedException.class,
                     () -> TestCAAIssuance.submit(gate, REQUEST, observer, submissions::incrementAndGet));
             assertEquals(1, submissions.get());
         }
@@ -565,7 +668,7 @@ class CAAIssuanceGateTest {
             TestDNSProvider.lookups.set(0);
             AtomicInteger submissions = new AtomicInteger();
             try (CAAIssuanceGate gate = CAAIssuanceGate.open(properties(), getClass().getClassLoader())) {
-                CAAIssuanceGate.CAAApprovalException failure = assertThrows(CAAIssuanceGate.CAAApprovalException.class,
+                CAAApprovalException failure = assertThrows(CAAApprovalException.class,
                         () -> TestCAAIssuance.submit(gate, REQUEST, decision -> {}, submissions::incrementAndGet));
 
                 String scenario = absent ? "absence" : "grant";

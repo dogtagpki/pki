@@ -27,6 +27,9 @@ public interface CAAValidator extends AutoCloseable {
      * reported as ERROR decisions. An exception must also prevent issuance.
      * ALLOW covers only these names, this issuer policy and the stated lifetime;
      * it is not a transferable authorization token for a later request.
+     * Implementations must enforce complete CAA discovery, trusted assurance,
+     * property rules and issuer/account/method binding. Decision constructors
+     * validate report structure and do not repeat those semantic checks.
      */
     CAADecision validate(CAARequest request);
 }

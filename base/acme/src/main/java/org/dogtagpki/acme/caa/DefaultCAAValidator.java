@@ -20,6 +20,8 @@ import java.util.function.LongSupplier;
 import org.dogtagpki.acme.caa.CAADNSClient.LookupResult;
 import org.dogtagpki.acme.caa.CAADecision.NameDecision;
 import org.dogtagpki.acme.caa.CAADecision.Reason;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Discovers and evaluates CAA policy for all DNS names in one issuance request.
@@ -51,6 +53,7 @@ import org.dogtagpki.acme.caa.CAADecision.Reason;
  * issuer policy and decision freshness through signing.
  */
 public final class DefaultCAAValidator implements CAAValidator {
+    private static final Logger logger = LoggerFactory.getLogger(DefaultCAAValidator.class);
     private final CAADNSClient client;
     private final CAAPolicy policy;
     private final Semaphore checks;
@@ -143,6 +146,7 @@ public final class DefaultCAAValidator implements CAAValidator {
         Instant started = clock.instant();
         List<NameDecision> decisions = new ArrayList<>();
         Map<DNSDomainName, LookupResult> observations = new HashMap<>();
+        String firstLimit = null;
 
         boolean admitted = !closed.get() && checks.tryAcquire();
         try {
@@ -187,11 +191,20 @@ public final class DefaultCAAValidator implements CAAValidator {
                     budget.check();
                     decisions.add(new NameDecision(name, reason, owner, discovery, Optional.empty()));
                 } catch (DNSLookupException e) {
+                    // Retain every per-name failure, and identify the first
+                    // limit for a single summary after all names are checked.
+                    if (firstLimit == null && e.failure().reason() == DNSLookupException.Reason.LIMIT_EXCEEDED) {
+                        firstLimit = !admitted ? "VALIDATION_CAPACITY"
+                                : budget.queryLimitExceeded ? "QUERY_BUDGET" : "DNS_ADAPTER";
+                    }
                     decisions.add(new NameDecision(name, Reason.DNS_FAILURE,
                             owner, discovery, Optional.of(e.failure())));
                 }
             }
 
+            if (firstLimit != null) {
+                logLimitExhaustion(firstLimit, request.names().size(), observations.size(), budget, policy);
+            }
             Instant finished = clock.instant();
             long deadline = budget.started + policy.limits().totalTimeout().toNanos();
             CAADecision decision = new CAADecision(decisions, started, finished, deadline);
@@ -202,7 +215,7 @@ public final class DefaultCAAValidator implements CAAValidator {
                 }
                 return decision;
             } catch (DNSLookupException e) {
-                var cause = closed.get()
+                DNSLookupException.Failure cause = closed.get()
                         ? failure(DNSLookupException.Reason.CANCELLED, "CAA checker closed").failure()
                         : e.failure();
                 decisions = invalidateApprovals(decisions, cause);
@@ -213,6 +226,22 @@ public final class DefaultCAAValidator implements CAAValidator {
                 checks.release();
             }
         }
+    }
+
+    /**
+     * Reports one summary for an attempt that hit a resource limit, identifying
+     * its first limit rejection and total admitted query reservations. Adapter
+     * limits are grouped without guessing which provider allowance failed.
+     * Reservations need not send DNS packets. Raw DNS and certificate-name
+     * data are omitted. This summary covers LIMIT_EXCEEDED failures only;
+     * deadline TIMEOUT failures remain in the per-name decision diagnostics.
+     */
+    private static void logLimitExhaustion(String limit, int names, int cachedCandidates,
+            Budget budget, CAAPolicy policy) {
+        logger.info("CAA limit exhausted: limit={} names={} cachedCandidates={} "
+                        + "queriesReserved={}/{} maxConcurrentChecks={}",
+                limit, names, cachedCandidates,
+                budget.queriesUsed(), policy.limits().maxQueries(), policy.limits().maxConcurrentChecks());
     }
 
     /**
@@ -283,7 +312,7 @@ public final class DefaultCAAValidator implements CAAValidator {
 
         // RFC 8659 Section 4.2: applicable records grant independently.
         Reason denied = Reason.ISSUER_NOT_AUTHORIZED;
-        for (var record : applicable) {
+        for (CAADNSClient.CAARecord record : applicable) {
             Reason result = grant(record.value(), context);
             if (result == Reason.ISSUER_AUTHORIZED) {
                 return result;
@@ -350,7 +379,7 @@ public final class DefaultCAAValidator implements CAAValidator {
             }
         }
 
-        for (var parameter : parameters.entrySet()) {
+        for (Map.Entry<String, String> parameter : parameters.entrySet()) {
             if (!Set.of("accounturi", "validationmethods").contains(parameter.getKey())) {
                 return Reason.UNSUPPORTED_PARAMETERS;
             }
@@ -448,9 +477,9 @@ public final class DefaultCAAValidator implements CAAValidator {
      *   name, parent lookup and alias follow-up uses that same budget.
      * - A new validation attempt gets a new budget. This mutable instance is
      *   used sequentially within its attempt, not shared between concurrent calls.
-     * - Limits come from CAAPolicy.limits(), not administrator configuration.
-     *   Current production limits are 5 seconds total, 1 second per query,
-     *   and 128 queries across the entire attempt.
+     * - Limits come from CAAPolicy.limits(), using defaults or host-configured
+     *   overrides. Provisional defaults are 5 seconds total, 1 second per query,
+     *   and 512 query reservations across the entire attempt.
      * - The validator's semaphore separately limits concurrent attempts.
      *
      * Accounting and enforcement:
@@ -477,6 +506,7 @@ public final class DefaultCAAValidator implements CAAValidator {
         private final LongSupplier clock;
         private final CAAPolicy.Limits limits;
         private int queries;
+        private boolean queryLimitExceeded;
 
         Budget(CAAPolicy.Limits limits) {
             this(limits, System::nanoTime);
@@ -510,10 +540,17 @@ public final class DefaultCAAValidator implements CAAValidator {
         @Override
         public void reserveQuery() throws DNSLookupException {
             check();
-            if (++queries > limits.maxQueries()) {
+            if (queries >= limits.maxQueries()) {
+                queryLimitExceeded = true;
                 throw failure(DNSLookupException.Reason.LIMIT_EXCEEDED,
                         "CAA query limit exceeded");
             }
+            queries++;
+        }
+
+        /** Returns admitted query reservations, excluding requests rejected at the cap. */
+        int queriesUsed() {
+            return queries;
         }
 
         /**

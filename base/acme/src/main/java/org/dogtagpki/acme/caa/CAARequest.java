@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Supplies the certificate identities and trusted binding facts for one CAA
@@ -40,9 +41,9 @@ import java.util.Optional;
 public record CAARequest(
         List<CertificateName> names,
         Map<CertificateName, IssuanceContext> contexts) {
-    // Bound per-name reporting even when admission fails or the deadline expires.
-    // This matches the fixed client-query allowance, without promising that every
-    // request at the limit can finish within the other discovery/resource limits.
+    // Bound per-name admission and reporting, not DNS-work completion. The
+    // independent query allowance is CAAPolicy.limits().maxQueries(); see
+    // CAASanBudgetTest for measured shared-parent and multi-domain costs.
     public static final int MAX_NAMES = 128;
 
     public CAARequest {
@@ -55,7 +56,7 @@ public record CAARequest(
 
         // The caller may change either collection after the size check. Bound
         // traversal itself and validate the entries we actually captured.
-        var distinctNames = new LinkedHashSet<CertificateName>();
+        Set<CertificateName> distinctNames = new LinkedHashSet<>();
         for (CertificateName name : names) {
             if (distinctNames.size() == MAX_NAMES || !distinctNames.add(Objects.requireNonNull(name))) {
                 throw new IllegalArgumentException("Too many or duplicate certificate names");
@@ -66,8 +67,8 @@ public record CAARequest(
         }
         names = List.copyOf(distinctNames);
 
-        var bindings = new HashMap<CertificateName, IssuanceContext>();
-        for (var entry : contexts.entrySet()) {
+        Map<CertificateName, IssuanceContext> bindings = new HashMap<>();
+        for (Map.Entry<CertificateName, IssuanceContext> entry : contexts.entrySet()) {
             CertificateName name = entry.getKey();
             if (!distinctNames.contains(name)) {
                 throw new IllegalArgumentException("Context must identify a requested name");

@@ -43,9 +43,10 @@ public interface CAADNSClient extends AutoCloseable {
      * Returns a complete relevant RRset or established absence, or throws a
      * typed failure. An empty record list alone does not establish absence;
      * incomplete or failed lookups must not be reported as absence.
-     * Every response used for a successful result must carry SECURE or
-     * UNCLASSIFIED status from a trusted enforcing resolver. The validator rejects
-     * UNTRUSTED observations before policy evaluation.
+     * Aggregate assurance must cover every response used, including alias
+     * traversal and absence. SECURE and UNCLASSIFIED rely on a trusted enforcing
+     * resolver. The validator rejects UNTRUSTED lookup results before policy
+     * evaluation.
      * Charge queries to the caller's attempt budget and honor its deadline.
      * The budget is not retained after this call.
      */
@@ -215,7 +216,8 @@ public interface CAADNSClient extends AutoCloseable {
     }
 
     /**
-     * Describes whether an observed response has trusted DNSSEC enforcement.
+     * Describes aggregate DNSSEC assurance for a lookup, including aliases
+     * and absence.
      * SECURE and UNCLASSIFIED both rely on a trusted enforcing resolver and
      * protected channel. UNCLASSIFIED does not independently prove that the
      * domain is insecure or unsigned. UNTRUSTED cannot authorize issuance.

@@ -18,6 +18,8 @@ import java.util.Optional;
  * - names retains each name's policy decision or evaluation failure, together
  *   with its DNS discovery evidence. The aggregate outcome is derived from
  *   those reasons rather than stored separately.
+ * - Constructors check report structure, not authorization. The producing
+ *   CAAValidator owns discovery, trust acceptance and CAA policy evaluation.
  *
  * Timing
  * - checkedAt records evaluation completion.
@@ -68,13 +70,12 @@ public record CAADecision(
      * - relevantOwner identifies the selected CAA RRset owner when
      *     available. Parent or alias discovery can make it differ from the
      *     certificate name.
-     * - discovery retains the DNS observations used for evaluation.
-     *   ISSUER_AUTHORIZED requires its last lookup to contain the selected
-     *   RRset, with record owners matching relevantOwner. NO_RESTRICTION
-     *   requires complete absence discovery or an RRset without applicable properties.
-     *   Approvals require trusted evidence for the full discovery sequence and
-     *   reject unknown critical properties. Issuer and binding matching remain
-     *   the producer's responsibility because they require policy and context.
+     * - discovery retains the DNS observations used for evaluation. Approvals
+     *   require evidence and a relevantOwner matching the final RRset, if any.
+     *   ISSUER_AUTHORIZED requires that final lookup to contain an RRset.
+     *   The constructor does not repeat parent discovery, assurance checks or
+     *   property interpretation. Those rules and issuer/account/method matching
+     *   belong to the producing CAAValidator, which has policy and context.
      * - For DNS_FAILURE, failure contains the detailed adapter
      *     or resource category, such as timeout or invalid DNSSEC assurance.
      *     Other reasons do not carry a DNS failure.
@@ -96,56 +97,27 @@ public record CAADecision(
                 throw new IllegalArgumentException("DNS_FAILURE reason requires matching failure details");
             }
 
-            if (reason.outcome() == Outcome.ALLOW && discovery.isEmpty()) {
-                throw new IllegalArgumentException("ALLOW requires DNS discovery evidence");
-            }
-
             if (reason.outcome() == Outcome.ALLOW) {
-                validateApproval(name, reason, relevantOwner, discovery);
+                if (discovery.isEmpty()) {
+                    throw new IllegalArgumentException("ALLOW requires DNS discovery evidence");
+                }
+                // Keep selection metadata consistent without re-evaluating CAA.
+                CAADNSClient.LookupResult selected = discovery.get(discovery.size() - 1);
+                boolean rrset = selected.kind() == CAADNSClient.LookupKind.RRSET;
+                if (reason == Reason.ISSUER_AUTHORIZED && !rrset) {
+                    throw new IllegalArgumentException("Issuer authorization requires a selected RRset");
+                }
+                Optional<DNSDomainName> selectedOwner = rrset
+                        ? Optional.of(selected.records().get(0).owner()) : Optional.empty();
+                if (!relevantOwner.equals(selectedOwner)) {
+                    throw new IllegalArgumentException("Approval owner must match the selected lookup");
+                }
             }
         }
 
         /** Derived from the reason so a name decision cannot carry a contradictory outcome. */
         public Outcome outcome() {
             return reason.outcome();
-        }
-    }
-
-    /** Check public approval evidence independently of the producer's issuance policy. */
-    private static void validateApproval(CAARequest.CertificateName name, Reason reason,
-            Optional<DNSDomainName> owner, List<CAADNSClient.LookupResult> discovery) {
-        DNSDomainName expected = name.baseName();
-        for (int i = 0; i < discovery.size(); i++) {
-            var lookup = discovery.get(i);
-            if (expected.asciiAbsoluteName().equals(".") || !lookup.candidate().equals(expected)) {
-                throw new IllegalArgumentException("Discovery must follow the certificate name's parent sequence");
-            }
-            if (lookup.assurance() == CAADNSClient.ValidationStatus.UNTRUSTED) {
-                throw new IllegalArgumentException("ALLOW requires trusted evidence for every lookup");
-            }
-            if (lookup.kind() == CAADNSClient.LookupKind.RRSET && i != discovery.size() - 1) {
-                throw new IllegalArgumentException("Discovery must stop at the first RRset");
-            }
-            expected = expected.parent();
-        }
-
-        var selected = discovery.get(discovery.size() - 1);
-        if (selected.kind() != CAADNSClient.LookupKind.RRSET) {
-            if (reason != Reason.NO_RESTRICTION || !expected.asciiAbsoluteName().equals(".") || owner.isPresent()) {
-                throw new IllegalArgumentException("Absence approval requires discovery through the TLD");
-            }
-            return;
-        }
-        if (owner.isEmpty()
-                || selected.records().stream().anyMatch(record -> !record.owner().equals(owner.get()))) {
-            throw new IllegalArgumentException("Approval requires the selected RRset owner");
-        }
-        if (CAAPolicy.hasUnknownCriticalProperty(selected.records())) {
-            throw new IllegalArgumentException("Unknown critical property prevents approval");
-        }
-        boolean hasApplicableRecords = !CAAPolicy.applicableRecords(selected.records(), name.wildcard()).isEmpty();
-        if (hasApplicableRecords != (reason == Reason.ISSUER_AUTHORIZED)) {
-            throw new IllegalArgumentException("Approval reason contradicts applicable issuance properties");
         }
     }
 
