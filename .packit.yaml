@@ -39,8 +39,8 @@ jobs:
       - "copr://@pki/master"
     targets:
       - fedora-all
-      - centos-stream-9-x86_64
-      - rhel-9-x86_64
+      - centos-stream-10-x86_64
+      - rhel-10-x86_64
     actions:
       get-current-version:
       - rpmspec -q --qf "%{Version}" --srpm pki.spec
@@ -52,8 +52,8 @@ jobs:
       - "copr://@pki/master"
     targets:
       - fedora-all
-      - centos-stream-9-x86_64
-      - rhel-9-x86_64
+      - centos-stream-10-x86_64
+      - rhel-10-x86_64
     actions:
       get-current-version:
       - rpmspec -q --qf "%{Version}" --srpm pki.spec
