@@ -146,6 +146,7 @@ jobs:
           # run container as PKI user
           User=pkiuser
           Group=pkiuser
+          GroupAdd=tomcat
           # use shared folders in PKI home directory
           Volume=/etc/pki/pki-tomcat:/conf
           Volume=/var/log/pki/pki-tomcat:/logs
@@ -355,7 +356,7 @@ jobs:
           cat > expected_new << EOF
           drwxrwx--- pkiuser backup
           drwxrwx--- pkiuser ca
-          -rw-r--r-- pkiuser localhost_access_log.$DATE.txt
+          -rw-r----- pkiuser localhost_access_log.$DATE.txt
           drwxr-x--- pkiuser pki
           EOF
 
