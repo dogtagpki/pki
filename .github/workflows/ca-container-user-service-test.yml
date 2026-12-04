@@ -121,6 +121,10 @@ jobs:
 
       - name: Create CA user service
         run: |
+          # Retrieve user file limit to configure in podman
+          SOFT=$( docker exec -u pkiuser pki ulimit -Sn )
+          HARD=$( docker exec -u pkiuser pki ulimit -Hn )
+
           # create container unit file
           # https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html
           docker exec -u pkiuser pki mkdir -p /home/pkiuser/.config/containers/systemd
@@ -135,7 +139,9 @@ jobs:
           # run container as PKI user
           User=pkiuser
           Group=pkiuser
+          GroupAdd=tomcat
           UserNS=keep-id
+          Ulimit=nofile=$SOFT:$HARD
 
           # use shared folders in home directory
           Volume=/home/pkiuser/.dogtag/pki-ca/conf:/conf
@@ -342,7 +348,7 @@ jobs:
           drwxrwx--- pkiuser backup
           drwxrwx--- pkiuser ca
           -rw-rw-rw- pkiuser localhost_access_log.$DATE.txt
-          drwxr-x--- pkiuser pki
+          drwxrwxrwx pkiuser pki
           EOF
 
           diff expected_$TOMCAT_FLAVOR output
