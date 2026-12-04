@@ -406,44 +406,6 @@ public class CAAContractsTest {
     }
 
     /**
-     * An approval without DNS evidence remains invalid even though its outcome
-     * is now derived from the reason.
-     */
-    @Test
-    void refusesAnAllowDecisionWithoutDiscovery() {
-        CAARequest.CertificateName name = new CAARequest.CertificateName(NAME, false);
-
-        assertThrows(IllegalArgumentException.class, () -> new CAADecision.NameDecision(name,
-                CAADecision.Reason.NO_RESTRICTION, Optional.empty(), List.of(), Optional.empty()));
-    }
-
-    /**
-     * An issuer grant needs a selected RRset, not merely some DNS observations.
-     * Missing/mismatched owners and an RRset before a final absence are invalid.
-     */
-    @Test
-    void issuerAuthorizationRequiresTheSelectedOwnersRrset() {
-        CAARequest.CertificateName name = new CAARequest.CertificateName(NAME, false);
-        CAADNSClient.LookupResult absence = lookup(NAME, CAADNSClient.LookupKind.ABSENT);
-        CAADNSClient.LookupResult grant = grantLookup(NAME);
-
-        for (Optional<DNSDomainName> owner : List.of(Optional.<DNSDomainName>empty(), Optional.of(NAME))) {
-            assertThrows(IllegalArgumentException.class, () -> new CAADecision.NameDecision(name,
-                    CAADecision.Reason.ISSUER_AUTHORIZED,
-                    owner, List.of(absence), Optional.empty()));
-        }
-        for (Optional<DNSDomainName> owner : List.of(Optional.<DNSDomainName>empty(),
-                Optional.of(new DNSDomainName("other.test.")))) {
-            assertThrows(IllegalArgumentException.class, () -> new CAADecision.NameDecision(name,
-                    CAADecision.Reason.ISSUER_AUTHORIZED,
-                    owner, List.of(grant), Optional.empty()));
-        }
-        assertThrows(IllegalArgumentException.class, () -> new CAADecision.NameDecision(name,
-                CAADecision.Reason.ISSUER_AUTHORIZED,
-                Optional.of(NAME), List.of(grant, absence), Optional.empty()));
-    }
-
-    /**
      * Keep legitimate grants at an alias target usable, and continue accepting
      * established absence as NO_RESTRICTION rather than demanding a grant.
      */
@@ -516,20 +478,6 @@ public class CAAContractsTest {
                 List.of(copy), CAADNSClient.ValidationStatus.UNCLASSIFIED, List.of(observation));
         assertEquals(first, second);
         assertEquals(first.hashCode(), second.hashCode());
-    }
-
-    /** Selection metadata must describe the final lookup even when it reports no restriction. */
-    @Test
-    void unrestrictedApprovalRequiresConsistentSelectionMetadata() {
-        CAARequest.CertificateName name = new CAARequest.CertificateName(NAME, false);
-        CAADNSClient.LookupResult grant = grantLookup(NAME);
-        for (Optional<DNSDomainName> owner : List.of(Optional.<DNSDomainName>empty(),
-                Optional.of(new DNSDomainName("other.test.")))) {
-            assertThrows(IllegalArgumentException.class, () -> new CAADecision.NameDecision(name,
-                    CAADecision.Reason.NO_RESTRICTION, owner, List.of(grant), Optional.empty()));
-        }
-        assertThrows(IllegalArgumentException.class, () -> new CAADecision.NameDecision(name,
-                CAADecision.Reason.NO_RESTRICTION, Optional.of(NAME), completeAbsence(), Optional.empty()));
     }
 
     /** Failed attempts retain untrusted observations as diagnostics rather than authorization. */

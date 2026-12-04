@@ -53,10 +53,6 @@ public final class TestCAALookupBudget implements CAADNSClient.LookupBudget {
 
     @Override
     public void reserveQuery() throws DNSLookupException {
-        reserve(queries);
-    }
-
-    private void reserve(AtomicInteger allowance) throws DNSLookupException {
         if (Thread.currentThread().isInterrupted()) {
             throw failure(DNSLookupException.Reason.CANCELLED, "CAA lookup interrupted");
         }
@@ -65,7 +61,7 @@ public final class TestCAALookupBudget implements CAADNSClient.LookupBudget {
         }
         // getAndUpdate returns the previous count while atomically decrementing
         // a positive allowance. Zero stays zero, so failed calls cannot wrap it.
-        if (allowance.getAndUpdate(value -> value > 0 ? value - 1 : 0) == 0) {
+        if (queries.getAndUpdate(value -> value > 0 ? value - 1 : 0) == 0) {
             throw failure(DNSLookupException.Reason.LIMIT_EXCEEDED, "CAA lookup allowance exhausted");
         }
     }

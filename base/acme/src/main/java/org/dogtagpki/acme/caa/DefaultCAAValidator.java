@@ -554,11 +554,11 @@ public final class DefaultCAAValidator implements CAAValidator {
         }
 
         /**
-         * Checks cancellation and returns the sampled tick without consuming an allowance.
+         * Checks cancellation and the deadline without consuming an allowance.
          * reserveQuery() additionally charges its counter before the DNS client
          * performs the corresponding work.
          */
-        long check() throws DNSLookupException {
+        void check() throws DNSLookupException {
             long now = clock.getAsLong();
             if (Thread.currentThread().isInterrupted()) {
                 throw failure(DNSLookupException.Reason.CANCELLED, "CAA check interrupted");
@@ -566,7 +566,6 @@ public final class DefaultCAAValidator implements CAAValidator {
             if (remaining(now).isZero()) {
                 throw failure(DNSLookupException.Reason.TIMEOUT, "CAA deadline exceeded");
             }
-            return now;
         }
     }
 }

@@ -9,10 +9,10 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
@@ -36,18 +36,18 @@ import java.util.stream.Collectors;
  *   the host closes the gate at shutdown, not after each enrollment request.
  *
  * Evaluation and submission:
- * - check() sends the decision to the observer, then checks shutdown,
- *   interruption, outcome and approval freshness. An observed ALLOW can still
- *   be blocked by those checks or an observer exception.
- * - Every observed closure throws CAAGateClosedException, including use after
- *   close() and shutdown during an enabled or disabled attempt's preparation.
- *   The host handles this lifecycle failure separately from CAA approval
- *   refusals. It does not require a decision or imply a policy denial.
- * - Observers run on calling threads and must support concurrent requests.
- * - The host maps refusals into its protocol's response and submits only after
- *   retaining the SubmissionCheck returned by check(). After issuer preparation,
- *   invoke its run() immediately before submission. If it throws, do not submit.
- *   Preserve the checked names, issuer policy and freshness through actual signing.
+ * - check() evaluates policy, then checks shutdown, interruption, outcome and
+ *   approval freshness. A normal return means the decision is usable now.
+ * - Every closure throws CAAGateClosedException, including use after close()
+ *   and shutdown during an enabled or disabled attempt's preparation. The host
+ *   handles this lifecycle failure separately from CAA approval refusals. It
+ *   does not require a decision or imply a policy denial.
+ * - The returned SubmissionCheck retains the decision for host reporting and
+ *   rechecks that same approval at issuer handoff. Logging and blocking issuer
+ *   preparation can consume its remaining time or race with shutdown.
+ * - Call the returned guard's run() immediately before every operation that
+ *   can trigger signing, including approval of a pending request. It performs
+ *   local checks only, without querying DNS or restarting the deadline.
  */
 public final class CAAIssuanceGate implements AutoCloseable {
     private final CAAValidator validator;
@@ -185,56 +185,71 @@ public final class CAAIssuanceGate implements AutoCloseable {
     }
 
     /**
-     * Returns after an unexpired approval, or when CAA is disabled.
+     * Evaluates once and returns a guard bound to this gate and that decision.
      *
-     * - Observers run on the calling threads and may run concurrently.
-     * - The observer receives evaluation evidence before the final gate check.
-     *   The host records submission approval separately.
-     * - With CAA enabled, observer failure or caller interruption blocks submission.
-     *   With CAA disabled, the host handles interruption and cancellation. The
-     *   gate leaves the interrupt flag intact and invokes neither DNS nor observer.
-     * - Retain the returned guard while preparing the issuer request. Call run()
-     *   immediately before each operation that can trigger signing, including
-     *   approval of a pending request. A thrown exception must block that operation.
+     * - The host reads decision() for reporting. It is empty when CAA is
+     *   disabled. A CAAApprovalException retains the refused decision instead.
+     * - With CAA enabled, caller interruption blocks approval. With CAA
+     *   disabled, the host handles interruption and cancellation. The gate
+     *   leaves the interrupt flag intact and performs no DNS lookup.
+     * - A successful return establishes approval now. Retain the guard while
+     *   logging and preparing the issuer request, then call run() immediately
+     *   before each operation that can sign. If it throws, do not submit.
      * - Checks are cooperative: shutdown after the final lifecycle check cannot
      *   revoke work already handed to the issuer.
      *
+     * @return the original evaluation evidence and its final submission guard
      * @throws CAAGateClosedException if this call observes a closed gate,
      *         before or after evaluation
      * @throws CAAApprovalException if enabled evaluation refuses approval or
      *         the caller is interrupted or the submission deadline has expired
      */
-    public SubmissionCheck check(CAARequest request, Consumer<CAADecision> observer) throws CAAApprovalException {
+    public SubmissionCheck check(CAARequest request) throws CAAApprovalException {
         checkOpen();
-        if (validator == null) {
-            // Return a guard that rechecks shutdown later at issuer handoff,
-            // even when CAA checking is disabled.
-            return this::checkOpen;
-        }
-        CAADecision decision = validator.validate(request);
-        observer.accept(decision);
-        SubmissionCheck check = () -> checkSubmission(decision);
-        check.run();
-        return check;
+        Optional<CAADecision> decision = validator == null
+                ? Optional.empty() : Optional.of(validator.validate(request));
+        SubmissionCheck submission = new SubmissionCheck(decision);
+        submission.run();
+        return submission;
     }
 
     /**
-     * Used only for the request that produced this decision. Never persist or
-     * share across attempts.
-     *
-     * Every guard rechecks shutdown. Enabled guards also recheck the caller's
-     * interruption status and the original decision and submission deadline.
+     * Retains one attempt's decision and the gate that approved it. Only the
+     * gate constructs these guards; callers cannot substitute another decision.
+     * Use it only for the original request and issuer policy, never persist it
+     * or share it across attempts.
      */
-    @FunctionalInterface
-    public interface SubmissionCheck {
+    public final class SubmissionCheck {
+        private final Optional<CAADecision> decision;
+
+        private SubmissionCheck(Optional<CAADecision> decision) {
+            this.decision = decision;
+        }
+
+        /** Evaluation evidence for host reporting, empty when CAA is disabled. */
+        public Optional<CAADecision> decision() {
+            return decision;
+        }
+
         /**
-         * Performs the final local checks before an operation that can sign.
+         * Rechecks immediately before an operation that can trigger signing.
+         * The first check can precede logging, network preparation or request
+         * review. Those steps may outlive the approval or overlap shutdown.
+         * This method checks the original decision without new DNS work or a
+         * new deadline. It may be called again before pending-request approval.
+         * Disabled guards still check shutdown; the host handles interruption.
          *
-         * @throws CAAGateClosedException if the guard observes a closed gate,
-         *         whether CAA is enabled or disabled
-         * @throws CAAApprovalException if an enabled guard refuses approval
+         * @throws CAAGateClosedException if the gate has closed
+         * @throws CAAApprovalException if enabled approval has expired or the
+         *         caller is interrupted
          */
-        void run() throws CAAApprovalException;
+        public void run() throws CAAApprovalException {
+            if (decision.isPresent()) {
+                checkDecision(decision.get());
+            } else {
+                checkOpen();
+            }
+        }
     }
 
     private void checkOpen() {
@@ -243,7 +258,7 @@ public final class CAAIssuanceGate implements AutoCloseable {
         }
     }
 
-    private void checkSubmission(CAADecision decision) throws CAAApprovalException {
+    private void checkDecision(CAADecision decision) throws CAAApprovalException {
         long now = nanoTime.getAsLong();
         checkOpen();
         if (Thread.currentThread().isInterrupted()) {

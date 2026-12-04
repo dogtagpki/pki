@@ -63,6 +63,11 @@ class DefaultCAAValidatorTest {
             assertEquals(List.of("www.customer.test.", "customer.test.", "test."), client.queries);
             assertEquals(client.queries, allowed.names().get(0).discovery().stream()
                     .map(lookup -> lookup.candidate().asciiAbsoluteName()).toList());
+            assertEquals(List.of(CAADNSClient.LookupKind.ABSENT, CAADNSClient.LookupKind.ABSENT,
+                    CAADNSClient.LookupKind.ABSENT), allowed.names().get(0).discovery().stream()
+                            .map(CAADNSClient.LookupResult::kind).toList());
+            assertEquals(NAME, allowed.names().get(0).name());
+            assertTrue(allowed.names().get(0).failure().isEmpty());
         }
     }
 
@@ -83,6 +88,8 @@ class DefaultCAAValidatorTest {
 
             assertEquals(CAADecision.Outcome.ALLOW, decision.outcome());
             assertEquals(CAADecision.Reason.NO_RESTRICTION, decision.names().get(0).reason());
+            assertEquals(Optional.of(NAME.baseName()), decision.names().get(0).relevantOwner());
+            assertEquals(List.of(client.answers.get(NAME.baseName())), decision.names().get(0).discovery());
             assertEquals(1, client.queries.size());
         }
     }
@@ -104,6 +111,11 @@ class DefaultCAAValidatorTest {
                 assertEquals(List.of("www.customer.test.", "customer.test."), client.queries, tag);
                 assertEquals(client.queries, decision.names().get(0).discovery().stream()
                         .map(lookup -> lookup.candidate().asciiAbsoluteName()).toList(), tag);
+                assertEquals(CAADNSClient.LookupKind.ABSENT, decision.names().get(0).discovery().get(0).kind(), tag);
+                assertEquals(client.answers.get(domain("customer.test")),
+                        decision.names().get(0).discovery().get(1), tag);
+                assertEquals(NAME, decision.names().get(0).name(), tag);
+                assertTrue(decision.names().get(0).failure().isEmpty(), tag);
             }
         }
     }
@@ -131,8 +143,128 @@ class DefaultCAAValidatorTest {
                         assertEquals(expected, decision.names().get(0).reason(), scenario);
                         assertEquals(Optional.of(NAME.baseName()), decision.names().get(0).relevantOwner(), scenario);
                         assertEquals(List.of("www.customer.test."), client.queries, scenario);
+                        assertEquals(List.of(client.answers.get(NAME.baseName())),
+                                decision.names().get(0).discovery(), scenario);
+                        assertEquals(name("www.customer.test", wildcard), decision.names().get(0).name(), scenario);
+                        assertTrue(decision.names().get(0).failure().isEmpty(), scenario);
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * A leaf, parent or TLD lookup can return an alias target's RRset. Both a
+     * grant and reporting-only policy must retain that exact lookup and its
+     * target owner, without consulting the denying policy above the candidate.
+     */
+    @Test
+    void aliasTargetOwnerAndRrsetAreRetainedAtEveryDiscoveryPosition() throws Exception {
+        List<DNSDomainName> candidates = List.of(NAME.baseName(), domain("customer.test"), domain("test"));
+        DNSDomainName target = domain("edge.provider.test");
+        for (int position = 0; position < candidates.size(); position++) {
+            for (String tag : List.of("issue", "iodef")) {
+                String scenario = "position=" + position + " tag=" + tag;
+                InMemoryDNSClient client = new InMemoryDNSClient();
+                List<CAADNSClient.LookupResult> expectedDiscovery = new ArrayList<>();
+                for (int prior = 0; prior < position; prior++) {
+                    CAADNSClient.LookupResult absent = absence(candidates.get(prior));
+                    client.answers.put(candidates.get(prior), absent);
+                    expectedDiscovery.add(absent);
+                }
+                DNSDomainName candidate = candidates.get(position);
+                String value = tag.equals("issue") ? ISSUER : "mailto:security@example.com";
+                CAADNSClient.LookupResult selected = new CAADNSClient.LookupResult(
+                        candidate, CAADNSClient.LookupKind.RRSET,
+                        List.of(record("edge.provider.test", 0, tag, value)),
+                        CAADNSClient.ValidationStatus.UNCLASSIFIED,
+                        List.of(evidence(candidate), evidence(target)));
+                client.answers.put(candidate, selected);
+                expectedDiscovery.add(selected);
+                if (position + 1 < candidates.size()) {
+                    DNSDomainName parent = candidates.get(position + 1);
+                    CAADNSClient.CAARecord denial = new CAADNSClient.CAARecord(
+                            parent, 60, 0, "issue", new byte[] { ';' });
+                    client.answers.put(parent, new CAADNSClient.LookupResult(
+                            parent, CAADNSClient.LookupKind.RRSET, List.of(denial),
+                            CAADNSClient.ValidationStatus.UNCLASSIFIED, List.of(evidence(parent))));
+                }
+
+                try (DefaultCAAValidator validator = new DefaultCAAValidator(client, policy())) {
+                    CAADecision evaluated = validator.validate(request(NAME));
+                    CAADecision.NameDecision decision = evaluated.names().get(0);
+
+                    assertEquals(CAADecision.Outcome.ALLOW, evaluated.outcome(), scenario);
+                    assertEquals(NAME, decision.name(), scenario);
+                    assertEquals(tag.equals("issue") ? CAADecision.Reason.ISSUER_AUTHORIZED
+                            : CAADecision.Reason.NO_RESTRICTION, decision.reason(), scenario);
+                    assertEquals(Optional.of(target), decision.relevantOwner(), scenario);
+                    assertEquals(expectedDiscovery, decision.discovery(), scenario);
+                    assertTrue(decision.failure().isEmpty(), scenario);
+                    assertEquals(candidates.subList(0, position + 1).stream()
+                            .map(DNSDomainName::asciiAbsoluteName).toList(), client.queries, scenario);
+                }
+            }
+        }
+    }
+
+    /** Alias absence retains its evidence and resumes discovery at the original parent. */
+    @Test
+    void aliasAbsenceRetainsEvidenceAndUsesTheOriginalParentsPolicy() throws Exception {
+        InMemoryDNSClient client = new InMemoryDNSClient();
+        DNSDomainName target = domain("edge.provider.test");
+        CAADNSClient.LookupResult aliasAbsence = new CAADNSClient.LookupResult(
+                NAME.baseName(), CAADNSClient.LookupKind.ABSENT, List.of(),
+                CAADNSClient.ValidationStatus.UNCLASSIFIED,
+                List.of(evidence(NAME.baseName()), evidence(target)));
+        client.answers.put(NAME.baseName(), aliasAbsence);
+        client.put("customer.test", record("customer.test", 0, "issue", ISSUER));
+        client.put("provider.test", record("provider.test", 0, "issue", ";"));
+
+        try (DefaultCAAValidator validator = new DefaultCAAValidator(client, policy())) {
+            CAADecision evaluated = validator.validate(request(NAME));
+            CAADecision.NameDecision decision = evaluated.names().get(0);
+
+            assertEquals(CAADecision.Outcome.ALLOW, evaluated.outcome());
+            assertEquals(CAADecision.Reason.ISSUER_AUTHORIZED, decision.reason());
+            assertEquals(Optional.of(domain("customer.test")), decision.relevantOwner());
+            assertEquals(List.of(aliasAbsence, client.answers.get(domain("customer.test"))), decision.discovery());
+            assertEquals(List.of("www.customer.test.", "customer.test."), client.queries);
+        }
+    }
+
+    /** An earlier name's selected owner or evidence must not leak into an unrestricted name. */
+    @Test
+    void selectedAndAbsentPoliciesRetainSeparateNameDecisionsInEitherOrder() throws Exception {
+        CAARequest.CertificateName unrestricted = name("service.other.test", true);
+        List<DNSDomainName> absentCandidates = List.of(unrestricted.baseName(), domain("other.test"), domain("test"));
+        for (boolean grantFirst : List.of(false, true)) {
+            InMemoryDNSClient client = new InMemoryDNSClient();
+            client.put("www.customer.test", record("www.customer.test", 0, "issue", ISSUER));
+            List<CAADNSClient.LookupResult> expectedAbsence = new ArrayList<>();
+            for (DNSDomainName candidate : absentCandidates) {
+                CAADNSClient.LookupResult absent = absence(candidate);
+                client.answers.put(candidate, absent);
+                expectedAbsence.add(absent);
+            }
+            List<CAARequest.CertificateName> names = grantFirst
+                    ? List.of(NAME, unrestricted) : List.of(unrestricted, NAME);
+
+            try (DefaultCAAValidator validator = new DefaultCAAValidator(client, policy())) {
+                CAADecision evaluated = validator.validate(new CAARequest(names, Map.of()));
+                assertEquals(CAADecision.Outcome.ALLOW, evaluated.outcome());
+                assertEquals(names, evaluated.names().stream().map(CAADecision.NameDecision::name).toList());
+                CAADecision.NameDecision grant = evaluated.names().get(grantFirst ? 0 : 1);
+                CAADecision.NameDecision absent = evaluated.names().get(grantFirst ? 1 : 0);
+
+                assertEquals(CAADecision.Reason.ISSUER_AUTHORIZED, grant.reason());
+                assertEquals(Optional.of(NAME.baseName()), grant.relevantOwner());
+                assertEquals(List.of(client.answers.get(NAME.baseName())), grant.discovery());
+                assertTrue(grant.failure().isEmpty());
+                assertEquals(CAADecision.Reason.NO_RESTRICTION, absent.reason());
+                assertTrue(absent.relevantOwner().isEmpty());
+                assertEquals(expectedAbsence, absent.discovery());
+                assertTrue(absent.failure().isEmpty());
             }
         }
     }
@@ -492,6 +624,9 @@ class DefaultCAAValidatorTest {
                 assertEquals(CAADecision.Reason.ISSUER_AUTHORIZED,
                         decision.names().get(0).reason(), test.scenario());
                 assertEquals(List.of("www.customer.test."), client.queries, test.scenario());
+                assertEquals(Optional.of(NAME.baseName()), decision.names().get(0).relevantOwner(), test.scenario());
+                assertEquals(List.of(client.answers.get(NAME.baseName())),
+                        decision.names().get(0).discovery(), test.scenario());
             }
         }
     }
@@ -651,9 +786,18 @@ class DefaultCAAValidatorTest {
             assertEquals(2, decision.names().size());
             assertEquals(List.of("www.customer.test.", "customer.test.", "api.customer.test."), client.queries);
 
-            for (CAADecision.NameDecision nameDecision : decision.names()) {
+            for (int index = 0; index < decision.names().size(); index++) {
+                CAADecision.NameDecision nameDecision = decision.names().get(index);
+                CAARequest.CertificateName expectedName = certificateRequest.names().get(index);
                 assertEquals(CAADecision.Outcome.ALLOW, nameDecision.outcome());
+                assertEquals(CAADecision.Reason.ISSUER_AUTHORIZED, nameDecision.reason());
+                assertEquals(expectedName, nameDecision.name());
                 assertEquals(domain("customer.test"), nameDecision.relevantOwner().orElseThrow());
+                assertEquals(List.of(expectedName.baseName(), domain("customer.test")),
+                        nameDecision.discovery().stream().map(CAADNSClient.LookupResult::candidate).toList());
+                assertEquals(CAADNSClient.LookupKind.ABSENT, nameDecision.discovery().get(0).kind());
+                assertEquals(client.answers.get(domain("customer.test")), nameDecision.discovery().get(1));
+                assertTrue(nameDecision.failure().isEmpty());
             }
         }
     }
