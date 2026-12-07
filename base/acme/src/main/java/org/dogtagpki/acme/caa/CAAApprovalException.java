@@ -17,7 +17,7 @@ public final class CAAApprovalException extends Exception {
     private final RejectionReason reason;
 
     CAAApprovalException(CAADecision decision, RejectionReason reason) {
-        super("CAA authorization did not permit issuance");
+        super("CAA authorization did not permit issuance: " + reason);
         this.decision = decision;
         this.reason = reason;
     }

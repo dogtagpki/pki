@@ -45,9 +45,10 @@ import java.util.stream.Collectors;
  * - The returned SubmissionCheck retains the decision for host reporting and
  *   rechecks that same approval at issuer handoff. Logging and blocking issuer
  *   preparation can consume its remaining time or race with shutdown.
- * - Call the returned guard's run() immediately before every operation that
- *   can trigger signing, including approval of a pending request. It performs
- *   local checks only, without querying DNS or restarting the deadline.
+ * - Call the returned guard's checkStillValidBeforeSubmission() immediately
+ *   before every operation that can trigger signing, including approval of a
+ *   pending request. It performs local checks only, without querying DNS or
+ *   restarting the deadline.
  */
 public final class CAAIssuanceGate implements AutoCloseable {
     private final CAAValidator validator;
@@ -193,8 +194,9 @@ public final class CAAIssuanceGate implements AutoCloseable {
      *   disabled, the host handles interruption and cancellation. The gate
      *   leaves the interrupt flag intact and performs no DNS lookup.
      * - A successful return establishes approval now. Retain the guard while
-     *   logging and preparing the issuer request, then call run() immediately
-     *   before each operation that can sign. If it throws, do not submit.
+     *   logging and preparing the issuer request, then call
+     *   checkStillValidBeforeSubmission() immediately before each operation
+     *   that can sign. If it throws, do not submit.
      * - Checks are cooperative: shutdown after the final lifecycle check cannot
      *   revoke work already handed to the issuer.
      *
@@ -209,7 +211,7 @@ public final class CAAIssuanceGate implements AutoCloseable {
         Optional<CAADecision> decision = validator == null
                 ? Optional.empty() : Optional.of(validator.validate(request));
         SubmissionCheck submission = new SubmissionCheck(decision);
-        submission.run();
+        submission.checkStillValidBeforeSubmission();
         return submission;
     }
 
@@ -243,7 +245,7 @@ public final class CAAIssuanceGate implements AutoCloseable {
          * @throws CAAApprovalException if enabled approval has expired or the
          *         caller is interrupted
          */
-        public void run() throws CAAApprovalException {
+        public void checkStillValidBeforeSubmission() throws CAAApprovalException {
             if (decision.isPresent()) {
                 checkDecision(decision.get());
             } else {

@@ -20,7 +20,7 @@ public final class TestCAAIssuance {
             Callable<T> submission) throws Exception {
         CAAIssuanceGate.SubmissionCheck checked = gate.check(request);
         // Model the issuer's final handoff after any intervening preparation.
-        checked.run();
+        checked.checkStillValidBeforeSubmission();
         return submission.call();
     }
 }

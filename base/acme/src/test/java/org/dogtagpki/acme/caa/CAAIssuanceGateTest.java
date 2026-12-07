@@ -281,7 +281,7 @@ class CAAIssuanceGateTest {
 
             assertEquals(names, decision.names().stream().map(CAADecision.NameDecision::name).toList());
             assertEquals(CAADecision.Outcome.ALLOW, decision.outcome());
-            checked.run();
+            checked.checkStillValidBeforeSubmission();
             assertSame(decision, checked.decision().orElseThrow());
         }
     }
@@ -303,6 +303,7 @@ class CAAIssuanceGateTest {
             CAAApprovalException error = assertThrows(CAAApprovalException.class,
                     () -> TestCAAIssuance.submit(gate, request, submissions::incrementAndGet));
             assertEquals(CAAIssuanceGate.RejectionReason.EVALUATION, error.reason());
+            assertTrue(error.getMessage().contains("EVALUATION"));
             assertEquals(names, error.decision().names().stream()
                     .map(CAADecision.NameDecision::name).toList());
             assertEquals(List.of(CAADecision.Outcome.ALLOW, CAADecision.Outcome.DENY),
@@ -321,6 +322,7 @@ class CAAIssuanceGateTest {
             CAAApprovalException expired = assertThrows(CAAApprovalException.class,
                     () -> gate.check(REQUEST));
             assertEquals(CAAIssuanceGate.RejectionReason.EXPIRED, expired.reason());
+            assertTrue(expired.getMessage().contains("EXPIRED"));
         }
     }
 
@@ -334,18 +336,19 @@ class CAAIssuanceGateTest {
             int queries = TestDNSProvider.lookups.get();
 
             clock.elapsedNanos += Duration.ofSeconds(4).toNanos();
-            checked.run();
+            checked.checkStillValidBeforeSubmission();
             clock.elapsedNanos += Duration.ofSeconds(1).toNanos();
-            CAAApprovalException expired = assertThrows(CAAApprovalException.class, checked::run);
+            CAAApprovalException expired = assertThrows(CAAApprovalException.class,
+                    checked::checkStillValidBeforeSubmission);
 
             assertEquals(CAAIssuanceGate.RejectionReason.EXPIRED, expired.reason());
             assertSame(decision, expired.decision());
             assertEquals(queries, TestDNSProvider.lookups.get());
 
             // A new attempt gets fresh DNS evidence; the old guard stays expired.
-            gate.check(REQUEST).run();
+            gate.check(REQUEST).checkStillValidBeforeSubmission();
             assertTrue(TestDNSProvider.lookups.get() > queries);
-            assertThrows(CAAApprovalException.class, checked::run);
+            assertThrows(CAAApprovalException.class, checked::checkStillValidBeforeSubmission);
         }
     }
 
@@ -375,8 +378,8 @@ class CAAIssuanceGateTest {
             gate.close();
             Thread.currentThread().interrupt();
             try {
-                assertThrows(CAAGateClosedException.class, checked::run);
-                assertThrows(CAAGateClosedException.class, checked::run);
+                assertThrows(CAAGateClosedException.class, checked::checkStillValidBeforeSubmission);
+                assertThrows(CAAGateClosedException.class, checked::checkStillValidBeforeSubmission);
                 assertTrue(Thread.currentThread().isInterrupted());
                 assertEquals(1, TestDNSProvider.lookups.get());
                 assertEquals(1, TestDNSProvider.closes.get());
@@ -394,9 +397,9 @@ class CAAIssuanceGateTest {
             assertTrue(checked.decision().isEmpty());
             Thread.currentThread().interrupt();
             try {
-                checked.run();
+                checked.checkStillValidBeforeSubmission();
                 gate.close();
-                assertThrows(CAAGateClosedException.class, checked::run);
+                assertThrows(CAAGateClosedException.class, checked::checkStillValidBeforeSubmission);
                 assertTrue(Thread.currentThread().isInterrupted());
                 assertEquals(0, TestDNSProvider.opens.get());
                 assertEquals(0, TestDNSProvider.lookups.get());
@@ -413,7 +416,7 @@ class CAAIssuanceGateTest {
         try (CAAIssuanceGate gate = timedGate(clock)) {
             CAAIssuanceGate.SubmissionCheck checked = gate.check(REQUEST);
             clock.onElapsedRead = gate::close;
-            assertThrows(CAAGateClosedException.class, checked::run);
+            assertThrows(CAAGateClosedException.class, checked::checkStillValidBeforeSubmission);
         }
     }
 
@@ -424,8 +427,10 @@ class CAAIssuanceGateTest {
         try (CAAIssuanceGate gate = timedGate(clock)) {
             CAAIssuanceGate.SubmissionCheck checked = gate.check(REQUEST);
             clock.onElapsedRead = Thread.currentThread()::interrupt;
-            CAAApprovalException cancelled = assertThrows(CAAApprovalException.class, checked::run);
+            CAAApprovalException cancelled = assertThrows(CAAApprovalException.class,
+                    checked::checkStillValidBeforeSubmission);
             assertEquals(CAAIssuanceGate.RejectionReason.CANCELLED, cancelled.reason());
+            assertTrue(cancelled.getMessage().contains("CANCELLED"));
             assertSame(checked.decision().orElseThrow(), cancelled.decision());
             assertTrue(Thread.currentThread().isInterrupted());
         } finally {
