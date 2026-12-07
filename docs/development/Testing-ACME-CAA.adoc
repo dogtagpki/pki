@@ -140,6 +140,118 @@ DNSSEC work, warm/cold caches, upstream latency and longer sustained runs.
 Use a private resolver fixture for those measurements. This loopback
 profile does not exercise real DNSSEC validation, public DNS or issuance.
 
+== Build Binaries or Local RPMs ==
+
+The `build.sh` route uses a supplied JAR/POM instead of a dependency RPM.
+Downloads happen before source generation; the RPM build does not fetch
+dnsjava from the network.
+
+=== Select a Reusable Input Directory ===
+
+Run commands from the repository root. For the public 3.7.1 artifact:
+
+....
+export DNSJAVA_VERSION=3.7.1
+export DNSJAVA_INPUT_DIR="$HOME/.cache/pki/dnsjava/$DNSJAVA_VERSION"
+mkdir -p "$DNSJAVA_INPUT_DIR"
+....
+
+These variables select inputs for the commands in this guide. They do not
+enable the adapter, and `build.sh` does not read them automatically. You can
+set them in your shell or local devcontainer configuration. Use a persistent
+cache location when recreating containers. `DNSJAVA_INPUT_DIR` must contain
+`dnsjava-$DNSJAVA_VERSION.jar` and its matching POM directly. For an existing
+Maven cache, use the version directory, for example
+`$HOME/.m2/repository/dnsjava/dnsjava/$DNSJAVA_VERSION`, rather than the
+repository root. Another verified directory with those flat filenames also
+works.
+
+=== Prepare the Public Artifact Once ===
+
+Skip the downloads if the selected directory already contains the matching
+files. The following URLs apply specifically to public 3.7.1:
+
+....
+curl --fail --location --show-error \
+    --output "$DNSJAVA_INPUT_DIR/dnsjava-$DNSJAVA_VERSION.jar" \
+    "https://repo.maven.apache.org/maven2/dnsjava/dnsjava/$DNSJAVA_VERSION/dnsjava-$DNSJAVA_VERSION.jar"
+curl --fail --location --show-error \
+    --output "$DNSJAVA_INPUT_DIR/dnsjava-$DNSJAVA_VERSION.pom" \
+    "https://repo.maven.apache.org/maven2/dnsjava/dnsjava/$DNSJAVA_VERSION/dnsjava-$DNSJAVA_VERSION.pom"
+....
+
+Verify the selected JAR and POM even when the downloads were skipped:
+
+....
+(
+    cd "$DNSJAVA_INPUT_DIR" && sha256sum --check <<'CHECKSUMS'
+aaa254e46bc92161296ac52678e617e028c62947fface075508df2210875558c  dnsjava-3.7.1.jar
+293da64c617570298d367c1e9822fbf739ae3b5e4a797b672e7e8642fa28e016  dnsjava-3.7.1.pom
+CHECKSUMS
+)
+....
+
+Require both checksum checks to pass before continuing. Alternatively, use
+an approved artifact pair and its corresponding verified checksums. A PNC
+artifact retains its original version, such as `3.7.1.redhat-00002`; do not
+rename it to the public version or apply the public checksums to it.
+
+The minimum version is 3.7.1. Local RPM source generation accepts versions
+of the form `X.Y.Z` or `X.Y.Z.redhat-NNNNN` and selects that version for XMvn.
+The build script, RPM spec and adapter CMake configuration reject older
+versions. Plain Maven uses the selected `dnsjava.version` without a separate
+minimum-version check; keep any override at 3.7.1 or newer.
+For plain Maven tests of a PNC artifact, its matching JAR/POM must also be
+available through Maven's configured repositories or cache. Setting an input
+directory alone does not register an artifact with plain Maven.
+
+=== Supply the Inputs to This Checkout ===
+
+Copy only the runtime JAR and its matching POM:
+
+....
+mkdir -p base/acme/lib
+cp "$DNSJAVA_INPUT_DIR/dnsjava-$DNSJAVA_VERSION.jar" \
+    "$DNSJAVA_INPUT_DIR/dnsjava-$DNSJAVA_VERSION.pom" base/acme/lib/
+....
+
+Keep exactly one runtime JAR in `base/acme/lib`; do not add sources or
+javadoc JARs. This directory is ignored by Git. A new checkout needs the
+copy step again, but can reuse the same verified cache. When changing
+versions, move the old inputs out of this directory and use a fresh build
+working directory.
+
+For direct CMake builds, `-DDNSJAVA_JAR=/absolute/path/to/dnsjava.jar`
+explicitly overrides bundled and system discovery. This setting remains in
+`CMakeCache.txt` when the build directory is reused. To return to automatic
+discovery, reconfigure with `cmake -U DNSJAVA_JAR -S . -B BUILD_DIR`, using
+the existing build directory and its normal configuration options. Use a
+fresh build directory when changing between bundled and system modes.
+System mode links to the external JAR; keep that file installed for as long
+as the adapter uses it. Enabled RPM builds use private bundling instead.
+
+=== Build ===
+
+Build binaries or local RPMs with explicit enablement:
+
+....
+./build.sh --with-acme-dnsjava dist
+./build.sh --with-acme-dnsjava rpm
+....
+
+Enabled source generation includes the selected JAR/POM even with
+`--source-tag=HEAD`. The spec registers those inputs with build-local XMvn
+metadata, so an SRPM can rebuild offline with normal PKI build dependencies
+installed. No global dnsjava Maven metadata or dependency RPM is installed.
+Default builds omit the adapter and prepared dnsjava inputs.
+
+Inspect the resulting ACME RPM for the adapter JAR, a real private
+`WEB-INF/lib/dnsjava.jar`, the embedded license and `bundled(dnsjava)`.
+Its requirements must not include an external dnsjava package. After
+installing matching PKI RPMs in a disposable test environment, verify that
+the runtime JAR's checksum still matches the selected input and that the
+provider loads from the installed ACME classpath.
+
 == Optional DNSSEC Fixture ==
 
 The private DNSSEC tests require BIND, its DNSSEC signing utilities,
@@ -160,6 +272,21 @@ Missing tools fail an explicitly enabled fixture run. Without opt-in, this
 suite is skipped and does not establish DNSSEC coverage. Fixture results
 are separate from installed ACME enrollment tests and product qualification.
 
-Security-sensitive: provider loading, DNS response handling and delegated
-DNSSEC trust require focused review. Passing these tests does not establish
-complete CAA enforcement, public-trust compliance or product qualification.
+== Product Builds and Review ==
+
+Official RHCS builds obtain their approved dependency through downstream
+lookaside and bundle the PNC JAR privately in the ACME webapp. No separate
+dnsjava dependency RPM is required. Ordinary PKI and IdM builds leave the
+adapter disabled and omit both the adapter and its dependency.
+
+These local developer instructions do not replace the product build
+process. Validate the exact source-generation, spec and build mode used by
+the target release. A Fedora build does not qualify the RHCS/RHEL path,
+and a trial using a different downstream spec does not validate this
+upstream spec. Local bundled RPM testing is also separate from distributing
+prebuilt binaries through Fedora.
+
+Security-sensitive: dependency provenance, provider loading, DNS response
+handling and delegated DNSSEC trust require focused review. Passing these
+tests does not establish complete CAA enforcement, public-trust compliance,
+upgrade behavior or FIPS qualification.

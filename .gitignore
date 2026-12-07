@@ -14,3 +14,6 @@ base/tools/test/PKICertImport/dbs
 target/
 .flattened-pom.xml
 *.versionsBackup
+
+# Optional ACME dnsjava build inputs, supplied locally.
+/base/acme/lib/

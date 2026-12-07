@@ -52,6 +52,7 @@ DIST=
 
 WITH_JAVA=true
 WITH_CONSOLE=
+WITH_ACME_DNSJAVA=false
 RUN_TESTS=true
 
 WITH_APIV1=true
@@ -96,6 +97,7 @@ usage() {
     echo "    --dist=<name>                Distribution name (e.g. fc28)."
     echo "    --without-java               Do not build Java binaries."
     echo "    --with-console               Build console package."
+    echo "    --with-acme-dnsjava          Build the optional ACME dnsjava CAA adapter."
     echo "    --with-pkgs=<list>           Build packages specified in comma-separated list only."
     echo "    --without-pkgs=<list>        Build everything except packages specified in comma-separated list."
     echo "    --without-test               Do not run unit tests."
@@ -116,10 +118,47 @@ usage() {
     echo "    rpm      Build RPM packages."
 }
 
+# Binary and source-only builds need this check too; RPM prep checks separately.
+validate_dnsjava_version() {
+    local upstream="${1%%.redhat-*}"
+    local major minor patch
+    IFS=. read -r major minor patch <<< "$upstream"
+    if (( major < 3 || (major == 3 && (minor < 7 || (minor == 7 && patch < 1))) )); then
+        echo "ERROR: dnsjava 3.7.1 or newer is required: $1" >&2
+        exit 1
+    fi
+}
+
 generate_rpm_sources() {
 
     PREFIX="pki-$FULL_VERSION"
     TARBALL="$PREFIX.tar.gz"
+
+    # Read prepared inputs only for enabled builds. One matching JAR/POM pair
+    # makes the generated source archive independent of the developer's cache.
+    DNSJAVA_INPUTS=()
+    if [ "$WITH_ACME_DNSJAVA" = true ] ; then
+        local jars=("$SRC_DIR"/base/acme/lib/dnsjava-*.jar)
+        if [ "${#jars[@]}" -ne 1 ] || [ ! -f "${jars[0]}" ] ; then
+            echo "ERROR: Supply exactly one dnsjava runtime JAR in base/acme/lib."
+            exit 1
+        fi
+        local jar_name="${jars[0]##*/}"
+        DNSJAVA_VERSION="${jar_name#dnsjava-}"
+        DNSJAVA_VERSION="${DNSJAVA_VERSION%.jar}"
+        if [[ ! "$DNSJAVA_VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(\.redhat-[0-9]+)?$ ]] ; then
+            echo "ERROR: Unsupported dnsjava version: $DNSJAVA_VERSION"
+            exit 1
+        fi
+        DNSJAVA_UPSTREAM_VERSION="${BASH_REMATCH[1]}"
+        validate_dnsjava_version "$DNSJAVA_VERSION"
+        local pom="base/acme/lib/dnsjava-$DNSJAVA_VERSION.pom"
+        if [ ! -f "$SRC_DIR/$pom" ] ; then
+            echo "ERROR: Supply the matching dnsjava POM: $pom"
+            exit 1
+        fi
+        DNSJAVA_INPUTS=("base/acme/lib/$jar_name" "$pom")
+    fi
 
     if [ "$SOURCE_TAG" != "" ] ; then
 
@@ -129,9 +168,9 @@ generate_rpm_sources() {
 
         git -C "$SRC_DIR" \
             archive \
-            --format=tar.gz \
+            --format=tar \
             --prefix "$PREFIX/" \
-            -o "$WORK_DIR/SOURCES/$TARBALL" \
+            -o "$WORK_DIR/SOURCES/$PREFIX.tar" \
             "$SOURCE_TAG"
 
         if [ "$SOURCE_TAG" != "HEAD" ] ; then
@@ -144,28 +183,42 @@ generate_rpm_sources() {
             fi
         fi
 
-        return
+    else
+
+        if [ "$VERBOSE" = true ] ; then
+            echo "Generating $TARBALL"
+        fi
+
+        tar cf "$WORK_DIR/SOURCES/$PREFIX.tar" \
+            --transform "s,^./,$PREFIX/," \
+            --exclude .git \
+            --exclude ./base/acme/lib \
+            --exclude .svn \
+            --exclude .swp \
+            --exclude .metadata \
+            --exclude .tox \
+            --exclude build \
+            --exclude dist \
+            --exclude target \
+            --exclude MANIFEST \
+            --exclude *.pyc \
+            --exclude __pycache__ \
+            -C "$SRC_DIR" \
+            .
     fi
 
-    if [ "$VERBOSE" = true ] ; then
-        echo "Generating $TARBALL"
+    # Append the selected dependency before compression, including with
+    # --source-tag. Default builds omit prepared dnsjava inputs.
+    if [ "$WITH_ACME_DNSJAVA" = true ] ; then
+        # Match git archive ownership and archive the selected file contents,
+        # including when the prepared inputs are symlinks.
+        tar --append --dereference --owner=0 --group=0 \
+            --transform "s,^,$PREFIX/," \
+            --file "$WORK_DIR/SOURCES/$PREFIX.tar" \
+            -C "$SRC_DIR" "${DNSJAVA_INPUTS[@]}"
     fi
-
-    tar czf "$WORK_DIR/SOURCES/$TARBALL" \
-        --transform "s,^./,$PREFIX/," \
-        --exclude .git \
-        --exclude .svn \
-        --exclude .swp \
-        --exclude .metadata \
-        --exclude .tox \
-        --exclude build \
-        --exclude dist \
-        --exclude target \
-        --exclude MANIFEST \
-        --exclude *.pyc \
-        --exclude __pycache__ \
-        -C "$SRC_DIR" \
-        .
+    gzip -n -c "$WORK_DIR/SOURCES/$PREFIX.tar" > "$WORK_DIR/SOURCES/$TARBALL"
+    rm "$WORK_DIR/SOURCES/$PREFIX.tar"
 }
 
 get_tomcat_app_server() {
@@ -293,6 +346,12 @@ generate_rpm_spec() {
         sed -i "s/%bcond_with *console\$/%bcond_without console/g" "$SPEC_FILE"
     fi
 
+    if [ "$WITH_ACME_DNSJAVA" = true ] ; then
+        sed -i "s/%bcond_with *acme_dnsjava\$/%bcond_without acme_dnsjava/g" "$SPEC_FILE"
+        sed -i "s/^%global *dnsjava_version .*\$/%global dnsjava_version $DNSJAVA_VERSION/" "$SPEC_FILE"
+        sed -i "s/^%global *dnsjava_upstream_version .*\$/%global dnsjava_upstream_version $DNSJAVA_UPSTREAM_VERSION/" "$SPEC_FILE"
+    fi
+
     # hard-code packages to build
     for package in "${PKGS_TO_SKIP[@]}"
     do
@@ -402,6 +461,9 @@ while getopts v-: arg ; do
             ;;
         with-console)
             WITH_CONSOLE=true
+            ;;
+        with-acme-dnsjava)
+            WITH_ACME_DNSJAVA=true
             ;;
         with-pkgs=?*)
             if [ "$WITHOUT_PKGS" != "" ]; then
@@ -779,6 +841,9 @@ if [ "$BUILD_TARGET" = "dist" ] ; then
     if [ "$WITH_CONSOLE" = true ] ; then
         OPTIONS+=(-DWITH_CONSOLE:BOOL=ON)
     fi
+
+    # Reset the cached selection too when reusing a previously enabled build.
+    OPTIONS+=(-DWITH_ACME_DNSJAVA:BOOL=$WITH_ACME_DNSJAVA)
 
     if [ "$RUN_TESTS" = false ] ; then
         OPTIONS+=(-DRUN_TESTS:BOOL=OFF)
