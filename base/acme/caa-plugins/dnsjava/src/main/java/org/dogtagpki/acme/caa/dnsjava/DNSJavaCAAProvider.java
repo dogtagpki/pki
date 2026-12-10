@@ -256,7 +256,7 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
 
             // Each call owns its alias history and cancellation state. Only
             // transport admission and client shutdown are shared across callers.
-            BudgetedResolver resolver = new BudgetedResolver(server, budget, evidence);
+            CAAResolver resolver = new CAAResolver(server, budget, evidence);
             LookupSession session = LookupSession.builder()
                     .resolver(resolver)
                     .executor(lookupExecutor)
@@ -315,7 +315,7 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
         }
 
         private void logLookupFailure(DNSDomainName candidate, DNSLookupException failure,
-                BudgetedResolver resolver, long started) {
+                CAAResolver resolver, long started) {
             if (!logger.isDebugEnabled()) {
                 return;
             }
@@ -370,9 +370,15 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                 throw failure(DNSLookupException.Reason.TIMEOUT, "DNS query timed out", evidence, e);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                if (closed) {
+                    throw failure(DNSLookupException.Reason.CANCELLED, "DNS client is closed", evidence, e);
+                }
                 throw failure(DNSLookupException.Reason.CANCELLED, "DNS query interrupted", evidence, e);
             } catch (CancellationException e) {
-                throw failure(DNSLookupException.Reason.CANCELLED, "DNS query cancelled", evidence, e);
+                if (closed) {
+                    throw failure(DNSLookupException.Reason.CANCELLED, "DNS client is closed", evidence, e);
+                }
+                throw failure(DNSLookupException.Reason.CANCELLED, "CAA lookup cancelled", evidence, e);
             } catch (ExecutionException e) {
                 // dnsjava reports NXDOMAIN through exceptional completion.
                 // Check lifecycle state before accepting it as usable absence.
@@ -447,7 +453,7 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
          * lock pairs cancellation with dispatch, keeping lifecycle races local to
          * one lookup.
          */
-        private final class BudgetedResolver extends SimpleResolver implements IoClientFactory, TcpIoClient {
+        private final class CAAResolver extends SimpleResolver implements IoClientFactory, TcpIoClient {
             // The absolute allowance belongs to the exchange being serialized.
             // LookupSession dispatches this lookup's alias queries sequentially.
             private long dispatchDeadline;
@@ -470,7 +476,7 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
             // lookup from finishing its cancellation.
             private final Object cancelLock = new Object();
 
-            private BudgetedResolver(InetSocketAddress server, LookupBudget budget,
+            private CAAResolver(InetSocketAddress server, LookupBudget budget,
                     List<ResponseObservation> evidence) {
                 super(server);
                 this.budget = budget;
@@ -493,7 +499,10 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
             /** Alias follow-ups pass through the same query, time and admission limits. */
             @Override
             public CompletionStage<Message> sendAsync(Message query, Executor executor) {
-                if (closed || cancelled) {
+                if (closed) {
+                    return failed(DNSLookupException.Reason.CANCELLED, "DNS client is closed");
+                }
+                if (cancelled) {
                     return failed(DNSLookupException.Reason.CANCELLED, "CAA lookup cancelled");
                 }
                 slotOwnedByByteExchange = false;
@@ -510,7 +519,10 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                 try {
                     budget.reserveQuery();
                     reservedQueries++;
-                    if (closed || cancelled) {
+                    if (closed) {
+                        return failed(DNSLookupException.Reason.CANCELLED, "DNS client is closed");
+                    }
+                    if (cancelled) {
                         return failed(DNSLookupException.Reason.CANCELLED, "CAA lookup cancelled");
                     }
 
@@ -529,7 +541,12 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                     logger.debug("CAA DNS query: resolver={} name={} timeoutMs={} queriesReserved={}",
                             server, query.getQuestion().getName(), timeout.toMillis(), reservedQueries);
                     dispatchDeadline = deadline;
-                    setTimeout(timeout);
+                    // Avoid serialization if setup already exhausted the original allowance.
+                    long available = deadline - System.nanoTime();
+                    if (available <= 0) {
+                        return failed(DNSLookupException.Reason.TIMEOUT, "CAA lookup deadline exceeded");
+                    }
+                    setTimeout(Duration.ofNanos(available));
                     transport = super.sendAsync(query, executor).toCompletableFuture();
                 } catch (DNSLookupException | RuntimeException e) {
                     return CompletableFuture.failedFuture(e);
@@ -618,7 +635,10 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                     long now = System.nanoTime();
                     long available = Math.min(dispatchDeadline - now, remaining.toNanos());
                     CompletableFuture<byte[]> exchange;
-                    if (closed || cancelled || Thread.currentThread().isInterrupted()) {
+                    if (closed) {
+                        exchange = CompletableFuture.failedFuture(failure(
+                                DNSLookupException.Reason.CANCELLED, "DNS client is closed", List.of()));
+                    } else if (cancelled || Thread.currentThread().isInterrupted()) {
                         exchange = CompletableFuture.failedFuture(failure(
                                 DNSLookupException.Reason.CANCELLED, "CAA lookup cancelled", List.of()));
                     } else if (available <= 0) {
@@ -634,7 +654,10 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
 
             /** A timer installed on an already completed future cannot reject a late response. */
             private void checkResponseDeadline(long deadline) throws DNSLookupException {
-                if (closed || cancelled) {
+                if (closed) {
+                    throw failure(DNSLookupException.Reason.CANCELLED, "DNS client is closed", evidence);
+                }
+                if (cancelled) {
                     throw failure(DNSLookupException.Reason.CANCELLED, "CAA lookup cancelled", evidence);
                 }
                 if (deadline - System.nanoTime() <= 0 || budget.remaining().isZero()) {

@@ -218,6 +218,9 @@ public class DNSJavaCAAProviderTest {
                             DNSLookupException.Reason expected = closing
                                     ? DNSLookupException.Reason.CANCELLED : DNSLookupException.Reason.TIMEOUT;
                             assertEquals(expected, error.failure().reason());
+                            if (closing) {
+                                assertEquals("DNS client is closed", error.failure().message());
+                            }
                             assertEquals(1, error.failure().partialObservations().size());
                         } finally {
                             log.removeHandler(handler);
@@ -1306,8 +1309,9 @@ public class DNSJavaCAAProviderTest {
 
                 Exception error = assertThrows(Exception.class, () -> result.get(3, TimeUnit.SECONDS));
                 assertTrue(error.getCause() instanceof DNSLookupException);
-                assertEquals(DNSLookupException.Reason.CANCELLED,
-                        ((DNSLookupException) error.getCause()).failure().reason());
+                DNSLookupException cancelled = (DNSLookupException) error.getCause();
+                assertEquals(DNSLookupException.Reason.CANCELLED, cancelled.failure().reason());
+                assertEquals("DNS client is closed", cancelled.failure().message());
             } finally {
                 worker.shutdownNow();
             }
@@ -1359,6 +1363,7 @@ public class DNSJavaCAAProviderTest {
                     // This must finish through cancellation, before the ten-second query timeout.
                     DNSLookupException error = pending.get(5, TimeUnit.SECONDS);
                     assertEquals(DNSLookupException.Reason.CANCELLED, error.failure().reason(), closeDuring);
+                    assertEquals("DNS client is closed", error.failure().message(), closeDuring);
                     assertReason(DNSLookupException.Reason.CANCELLED, () -> client.resolveCaa(NAME, capacityBudget()));
                     assertTrue(dns.names().isEmpty(), "Setup-time shutdown must prevent DNS queries");
                 } finally {
@@ -1877,6 +1882,7 @@ public class DNSJavaCAAProviderTest {
                     DNSLookupException error = assertThrows(DNSLookupException.class,
                             () -> client.resolveCaa(NAME, capacityBudget()));
                     assertEquals(DNSLookupException.Reason.CANCELLED, error.failure().reason());
+                    assertEquals("DNS query interrupted", error.failure().message());
                     assertTrue(Thread.currentThread().isInterrupted(), "Caller interrupt must be preserved");
                 } catch (Throwable e) {
                     failure.set(e);
