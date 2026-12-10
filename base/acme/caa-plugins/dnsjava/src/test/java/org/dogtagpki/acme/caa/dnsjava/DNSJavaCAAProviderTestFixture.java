@@ -25,6 +25,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
@@ -49,9 +50,11 @@ final class DNSJavaCAAProviderTestFixture implements AutoCloseable {
     private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final CountDownLatch responseWritten = new CountDownLatch(1);
+    private final CountDownLatch replyWriteAttempted = new CountDownLatch(1);
     private final List<String> queries = new CopyOnWriteArrayList<>();
     private final boolean concurrentReplies;
     private final Runnable beforeReplySubmission;
+    private final AtomicInteger acceptedConnections = new AtomicInteger();
 
     DNSJavaCAAProviderTestFixture(Function<Message, Message> handler) throws IOException {
         this(handler, UnaryOperator.identity());
@@ -87,6 +90,7 @@ final class DNSJavaCAAProviderTestFixture implements AutoCloseable {
                 try {
                     Socket socket = listener.accept();
                     sockets.add(socket);
+                    acceptedConnections.incrementAndGet();
                     try {
                         workers.submit(() -> serve(socket, handler, wireTransform));
                     } catch (RejectedExecutionException e) {
@@ -167,7 +171,13 @@ final class DNSJavaCAAProviderTestFixture implements AutoCloseable {
             // The client can close before a delayed response is ready.
         } catch (Throwable e) {
             failure.compareAndSet(null, e);
+        } finally {
+            replyWriteAttempted.countDown();
         }
+    }
+
+    int acceptedConnections() {
+        return acceptedConnections.get();
     }
 
     List<String> names() {
@@ -176,6 +186,11 @@ final class DNSJavaCAAProviderTestFixture implements AutoCloseable {
 
     void awaitResponseWritten() throws InterruptedException {
         assertTrue(responseWritten.await(3, TimeUnit.SECONDS), "Fixture did not write a DNS response");
+    }
+
+    /** Late-reply tests observe the attempt even when the write is rejected. */
+    void awaitReplyWriteAttempted() throws InterruptedException {
+        assertTrue(replyWriteAttempted.await(3, TimeUnit.SECONDS), "Fixture did not attempt a DNS reply write");
     }
 
     CAADNSClientProvider.Config config() {

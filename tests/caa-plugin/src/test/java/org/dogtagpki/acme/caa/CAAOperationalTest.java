@@ -43,7 +43,7 @@ import org.xbill.DNS.Message;
 import org.xbill.DNS.Section;
 
 /**
- * Tests whether the shared CAA validator and dnsjava transport remain bounded
+ * Tests whether the shared CAA validator and DNS transport remain bounded
  * under timeouts, saturation, cancellation and shutdown. A local TCP server
  * holds or suppresses replies so each workload controls when work can finish.
  *
@@ -59,7 +59,7 @@ public class CAAOperationalTest {
 
     /**
      * Suppress 24 replies, then restore service. Query timeouts must remain
-     * bounded and shared transport resources must settle after recovery.
+     * bounded and transport resources must settle after recovery.
      */
     @Test
     void repeatedTimeoutsReleaseResourcesAndHealthyDnsRecovers() throws Exception {
@@ -83,7 +83,7 @@ public class CAAOperationalTest {
             assertTrue(elapsed < 15000, PROVIDER + " accumulated slow timeout/teardown: " + elapsed);
             dns.silent.set(false);
             assertEquals(CAADNSClient.LookupKind.RRSET, client.resolveCaa(NAME, budget()).kind(), PROVIDER);
-            // Allow shared transport pools, but reject growth proportional to failed calls.
+            // Allow bounded worker pools, but reject growth proportional to failed calls.
             long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
             while (System.nanoTime() < until
                     && !withinResourceAllowance(descriptors, threads, nativeThreads)) {
@@ -184,7 +184,7 @@ public class CAAOperationalTest {
     }
 
     /**
-     * Hold queries from two clients using dnsjava's shared transport. Closing
+     * Hold queries from two clients using separate TCP workers. Closing
      * one client must cancel its caller without closing the other client's
      * active lookup or preventing subsequent use of that surviving client.
      */
@@ -383,7 +383,7 @@ public class CAAOperationalTest {
      * Controls reply timing independently of callers. received signals that a
      * query arrived, hold blocks replies, and silent discards them. Reader and
      * reply workers are separate because dnsjava can multiplex queries on TCP.
-     * Pooled sockets may outlive cancelled callers; close() releases held work,
+     * Sockets may outlive cancelled callers; close() releases held work,
      * closes sockets and propagates unexpected worker failures.
      */
     private static final class FaultServer implements AutoCloseable {

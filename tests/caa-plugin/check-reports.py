@@ -24,6 +24,7 @@ SUITES = {
         'base/acme/caa-plugins/dnsjava': [
             'caa.dnsjava.DNSJavaCAAProviderTest',
             'caa.dnsjava.DNSJavaCAALimitsTest',
+            'caa.dnsjava.DNSJavaCAATcpClientTest',
         ],
         'tests/caa-plugin': ['caa.CAAProcessCleanupTest'],
     },
@@ -39,8 +40,9 @@ EXPECTED_TESTS = {
     'caa.CAASanBudgetTest': 14,
     'caa.DefaultCAAValidatorTest': 47,
     'caa.CAALookupBudgetTest': 5,
-    'caa.dnsjava.DNSJavaCAAProviderTest': 75,
+    'caa.dnsjava.DNSJavaCAAProviderTest': 82,
     'caa.dnsjava.DNSJavaCAALimitsTest': 7,
+    'caa.dnsjava.DNSJavaCAATcpClientTest': 7,
     'caa.CAAProcessCleanupTest': 3,
     'caa.CAADNSSECIntegrationTest': 6,
     'caa.CAAOperationalTest': 6,

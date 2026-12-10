@@ -24,6 +24,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -53,6 +54,9 @@ import org.xbill.DNS.SimpleResolver;
 import org.xbill.DNS.Section;
 import org.xbill.DNS.Type;
 import org.xbill.DNS.WireParseException;
+import org.xbill.DNS.io.IoClientFactory;
+import org.xbill.DNS.io.TcpIoClient;
+import org.xbill.DNS.io.UdpIoClient;
 import org.xbill.DNS.lookup.InvalidZoneDataException;
 import org.xbill.DNS.lookup.LookupFailedException;
 import org.xbill.DNS.lookup.LookupSession;
@@ -103,9 +107,9 @@ import org.xbill.DNS.lookup.ServerFailedException;
  *   an alias does not reset its allowance or deadline.
  * - dnsjava bounds message size and redirect chains. The adapter caps parsed
  *   records and rejects excess resource use rather than queuing it.
- * - Closing a client cancels waiting callers. Underlying TCP operations remain
- *   bounded by their per-query timeout and by a configurable transport cap.
- *   dnsjava's shared transport stays open for other clients.
+ * - Each client caps outstanding TCP queries at maxPendingQueries and rejects
+ *   excess queries before sending them. A caller timeout or client shutdown
+ *   ends the wait. Outstanding queries keep their slots until their sockets close.
  *
  * Logging:
  * - INFO summaries remain owned by DefaultCAAValidator. This adapter logs
@@ -141,6 +145,13 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
      */
     @Override
     public CAADNSClient open(Config config) throws DNSLookupException {
+        // Run continuations inline, normally on the TCP worker after socket cleanup.
+        // A shared parsing queue could retain replies after their callers time out.
+        return open(config, Runnable::run);
+    }
+
+    /** Let tests control parsing without occupying the JVM's shared worker pool. */
+    CAADNSClient open(Config config, Executor lookupExecutor) throws DNSLookupException {
         if (!CONFIGURATION_KEYS.containsAll(config.settings().keySet()) || config.settings().get("server") == null) {
             logger.debug("CAA dnsjava adapter configuration rejected: unknown or missing DNS setting");
             throw failure(DNSLookupException.Reason.CONFIGURATION, "Unknown or missing DNS setting", List.of());
@@ -170,7 +181,7 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
 
             logger.debug("Opening CAA dnsjava adapter: resolver={} port={} maxPendingQueries={}",
                     address.getHostAddress(), port, maxPendingQueries);
-            return new Client(new InetSocketAddress(address, port), maxPendingQueries);
+            return new Client(new InetSocketAddress(address, port), maxPendingQueries, lookupExecutor);
         } catch (IOException | IllegalArgumentException e) {
             logger.debug("CAA dnsjava adapter configuration rejected: cause={}", e.getClass().getName());
             throw failure(DNSLookupException.Reason.CONFIGURATION, "Invalid DNS adapter configuration", List.of(), e);
@@ -182,18 +193,22 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
      */
     private static final class Client implements CAADNSClient {
         private final InetSocketAddress server;
+        private final DNSJavaCAATcpClient tcp;
+        private final Executor lookupExecutor;
         // Publish shutdown to caller and resolver threads.
         private volatile boolean closed;
         // Client shutdown cancels outer lookups. Each caller's finally block
         // cancels its resolver's response waits; TCP retains its transport slot.
-        private final Set<CompletableFuture<?>> pending = ConcurrentHashMap.newKeySet();
+        private final Set<Future<?>> pending = ConcurrentHashMap.newKeySet();
         // Hold each slot until its TCP operation completes, even if the caller
         // cancels. Otherwise interrupted requests could accumulate network work.
         private final Semaphore transportSlots;
         private final int maxPendingQueries;
 
-        private Client(InetSocketAddress server, int maxPendingQueries) {
+        private Client(InetSocketAddress server, int maxPendingQueries, Executor lookupExecutor) {
             this.server = server;
+            tcp = new DNSJavaCAATcpClient(maxPendingQueries);
+            this.lookupExecutor = lookupExecutor;
             this.maxPendingQueries = maxPendingQueries;
             transportSlots = new Semaphore(maxPendingQueries);
         }
@@ -244,6 +259,7 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
             BudgetedResolver resolver = new BudgetedResolver(server, budget, evidence);
             LookupSession session = LookupSession.builder()
                     .resolver(resolver)
+                    .executor(lookupExecutor)
                     // dnsjava checks its counter before terminal data as well as
                     // redirects. Our normalized-alias counter enforces the cap;
                     // allow dnsjava to consume terminal data after the last hop.
@@ -251,7 +267,7 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                     .clearSearchPath()
                     .build();
 
-            CompletableFuture<org.xbill.DNS.lookup.LookupResult> future = null;
+            Future<org.xbill.DNS.lookup.LookupResult> future = null;
             try {
                 future = session.lookupAsync(current, Type.CAA).toCompletableFuture();
                 pending.add(future);
@@ -324,7 +340,7 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
          * including absence delivered as an exception. resolveCaa() owns cleanup.
          */
         private LookupResult awaitResult(DNSDomainName candidate, LookupBudget budget,
-                CompletableFuture<org.xbill.DNS.lookup.LookupResult> future,
+                Future<org.xbill.DNS.lookup.LookupResult> future,
                 List<ResponseObservation> evidence) throws DNSLookupException {
             try {
                 // Registration may have raced with close(). Cancelling here
@@ -426,13 +442,22 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
          * Applies the shared budget to each TCP exchange in one lookup.
          * This resolver's alias state and response waits belong to one caller;
          * transport slots belong to the enclosing client and outlive cancellation.
+         * Its I/O factory checks dispatch after SimpleResolver has serialized the
+         * query. Each TCP exchange owns its connection until completion. Its own
+         * lock pairs cancellation with dispatch, keeping lifecycle races local to
+         * one lookup.
          */
-        private final class BudgetedResolver extends SimpleResolver {
+        private final class BudgetedResolver extends SimpleResolver implements IoClientFactory, TcpIoClient {
+            // The absolute allowance belongs to the exchange being serialized.
+            // LookupSession dispatches this lookup's alias queries sequentially.
+            private long dispatchDeadline;
+            // True once the TCP hook took over the admitted slot's release.
+            private boolean slotOwnedByByteExchange;
             private final LookupBudget budget;
             private final List<ResponseObservation> evidence;
             // Tracks only this lookup's timed response futures. Cancelling
             // these waits leaves transport permits held until TCP completes.
-            private final Set<CompletableFuture<?>> lookupPending = ConcurrentHashMap.newKeySet();
+            private final Set<Future<?>> lookupPending = ConcurrentHashMap.newKeySet();
             // dnsjava tracks aliases it follows, but the NXDOMAIN shortcut hides
             // the final response from that history. Keep lookup-wide accounting.
             private final Map<Name, Name> aliases = new HashMap<>();
@@ -440,6 +465,10 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
             private int reservedQueries;
             // Publish caller cancellation to asynchronous response processing.
             private volatile boolean cancelled;
+            // Serializes this lookup's cancellation with its own TCP submission.
+            // Client-wide locks would let one lookup's dispatch delay another
+            // lookup from finishing its cancellation.
+            private final Object cancelLock = new Object();
 
             private BudgetedResolver(InetSocketAddress server, LookupBudget budget,
                     List<ResponseObservation> evidence) {
@@ -447,13 +476,16 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                 this.budget = budget;
                 this.evidence = evidence;
                 setTCP(true);
+                setIoClientFactory(this);
                 setEDNS(0, 0, ExtendedFlags.DO);
             }
 
             /** Cancel response waits without releasing slots for TCP work still running. */
             private void cancel() {
-                cancelled = true;
-                for (CompletableFuture<?> future : lookupPending) {
+                synchronized (cancelLock) {
+                    cancelled = true;
+                }
+                for (Future<?> future : lookupPending) {
                     future.cancel(true);
                 }
             }
@@ -464,6 +496,7 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                 if (closed || cancelled) {
                     return failed(DNSLookupException.Reason.CANCELLED, "CAA lookup cancelled");
                 }
+                slotOwnedByByteExchange = false;
 
                 // Reject overload before charging the caller's query allowance.
                 if (!transportSlots.tryAcquire()) {
@@ -472,7 +505,7 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                     return failed(DNSLookupException.Reason.LIMIT_EXCEEDED, "DNS transport is at capacity");
                 }
 
-                CompletableFuture<Message> transport = null;
+                CompletableFuture<Message> transport;
                 Duration timeout;
                 try {
                     budget.reserveQuery();
@@ -481,6 +514,9 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                         return failed(DNSLookupException.Reason.CANCELLED, "CAA lookup cancelled");
                     }
 
+                    // Start before reading the budget so setup time consumes the
+                    // allowance even if the worker pauses while evaluating it.
+                    long checkedAt = System.nanoTime();
                     Duration remaining = budget.remaining();
                     Duration queryTimeout = budget.queryTimeout();
                     timeout = remaining.compareTo(queryTimeout) < 0 ? remaining : queryTimeout;
@@ -488,66 +524,122 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                         return failed(DNSLookupException.Reason.TIMEOUT, "CAA lookup deadline exceeded");
                     }
 
-                    setTimeout(timeout);
+                    long deadline = checkedAt + timeout.toNanos();
                     query.getHeader().setFlag(Flags.AD);
                     logger.debug("CAA DNS query: resolver={} name={} timeoutMs={} queriesReserved={}",
                             server, query.getQuestion().getName(), timeout.toMillis(), reservedQueries);
+                    dispatchDeadline = deadline;
+                    setTimeout(timeout);
                     transport = super.sendAsync(query, executor).toCompletableFuture();
                 } catch (DNSLookupException | RuntimeException e) {
                     return CompletableFuture.failedFuture(e);
                 } finally {
-                    // Pre-send failures have no transport completion to release the slot.
-                    if (transport == null) {
+                    // Pre-dispatch failures have no byte exchange to release the slot.
+                    if (!slotOwnedByByteExchange) {
                         transportSlots.release();
                     }
                 }
 
-                // Caller cancellation may leave TCP running. Release its slot
-                // only when transport completes, before processing the response
-                // can start another query in the alias chain. After caller timeout,
-                // dnsjava's timeout sweep may delay release and briefly reject new work.
-                CompletableFuture<Message> released = transport.whenComplete((response, error) -> {
-                    transportSlots.release();
-                });
-
-                CompletableFuture<Message> checked = released.thenApply(response -> {
-                    if (closed || cancelled) {
-                        throw new CompletionException(failure(
-                                DNSLookupException.Reason.CANCELLED, "CAA lookup cancelled", evidence));
-                    }
-                    try {
-                        evidence.add(observe(response));
-                        validateRecordCount(response);
-                        Message accepted = stripInapplicableDname(response, query);
-                        logger.debug("CAA DNS response: resolver={} name={} rcode={} authenticated={} "
-                                        + "answers={} authority={} additional={}",
-                                server, query.getQuestion().getName(), accepted.getRcode(),
-                                accepted.getHeader().getFlag(Flags.AD),
-                                accepted.getSection(Section.ANSWER).size(),
-                                accepted.getSection(Section.AUTHORITY).size(),
-                                accepted.getSection(Section.ADDITIONAL).size());
-                        return validateResponse(query, accepted);
-                    } catch (DNSLookupException e) {
-                        throw new CompletionException(e);
-                    } catch (RuntimeException e) {
-                        throw new CompletionException(failure(
-                                DNSLookupException.Reason.MALFORMED_RESPONSE,
-                                "Malformed DNS response", evidence, e));
-                    }
-                });
-                // dnsjava only scans for transport timeouts once per selector
-                // cycle, so enforce the per-query allowance on the caller side
-                // as well. The transport slot remains held until the underlying
-                // operation actually completes.
-                CompletableFuture<Message> timed = checked.orTimeout(timeout.toNanos(), TimeUnit.NANOSECONDS);
-                lookupPending.add(timed);
+                // Byte-level cleanup owns the release: the permit returns when the
+                // exchange's socket closes, before a response can start the next
+                // query in the alias chain, independent of any queued parsing.
+                long exchangeDeadline = dispatchDeadline;
+                CompletableFuture<Message> checked = transport.thenApply(
+                        response -> processResponse(query, response, exchangeDeadline));
+                // Bound the caller's wait independently of worker scheduling and
+                // response processing, using the same absolute exchange deadline.
+                long waitNanos = Math.max(1, exchangeDeadline - System.nanoTime());
+                checked.orTimeout(waitNanos, TimeUnit.NANOSECONDS);
+                lookupPending.add(checked);
                 if (closed || cancelled) {
-                    timed.cancel(true);
+                    checked.cancel(true);
                 }
-                timed.whenComplete((response, error) -> {
-                    lookupPending.remove(timed);
+                checked.whenComplete((response, error) -> {
+                    lookupPending.remove(checked);
                 });
-                return timed;
+                return checked;
+            }
+
+            /**
+             * Record evidence and validate a reply before alias discovery continues.
+             * CompletionException carries checked DNS failures through dnsjava's async API.
+             */
+            private Message processResponse(Message query, Message response, long exchangeDeadline) {
+                try {
+                    checkResponseDeadline(exchangeDeadline);
+                    evidence.add(observe(response));
+                    validateRecordCount(response);
+                    Message accepted = stripInapplicableDname(response, query);
+                    logger.debug("CAA DNS response: resolver={} name={} rcode={} authenticated={} "
+                                    + "answers={} authority={} additional={}",
+                            server, query.getQuestion().getName(), accepted.getRcode(),
+                            accepted.getHeader().getFlag(Flags.AD),
+                            accepted.getSection(Section.ANSWER).size(),
+                            accepted.getSection(Section.AUTHORITY).size(),
+                            accepted.getSection(Section.ADDITIONAL).size());
+                    Message validated = validateResponse(query, accepted);
+                    checkResponseDeadline(exchangeDeadline);
+                    return validated;
+                } catch (DNSLookupException e) {
+                    throw new CompletionException(e);
+                } catch (RuntimeException e) {
+                    throw new CompletionException(failure(
+                            DNSLookupException.Reason.MALFORMED_RESPONSE,
+                            "Malformed DNS response", evidence, e));
+                }
+            }
+
+            @Override
+            public TcpIoClient createOrGetTcpClient() {
+                return this;
+            }
+
+            @Override
+            public UdpIoClient createOrGetUdpClient() {
+                throw new UnsupportedOperationException("CAA resolution requires TCP");
+            }
+
+            /**
+             * Check at dnsjava's byte-transport boundary, after serialization and
+             * library logging. This lookup's lock serializes the check with its
+             * own cancellation, so a caller finishing a timed-out lookup never
+             * waits behind another lookup's dispatch. Client shutdown sets the
+             * closed flag and shuts down the transport executor, which rejects
+             * later submissions. Already admitted exchanges may finish. Every
+             * branch here owns the admitted slot's release: capacity returns when the byte
+             * exchange finishes and its socket has closed, not when the caller's
+             * parse completes.
+             */
+            @Override
+            public CompletableFuture<byte[]> sendAndReceiveTcp(InetSocketAddress local, InetSocketAddress remote,
+                    Message query, byte[] data, Duration timeout) {
+                synchronized (cancelLock) {
+                    Duration remaining = budget.remaining();
+                    long now = System.nanoTime();
+                    long available = Math.min(dispatchDeadline - now, remaining.toNanos());
+                    CompletableFuture<byte[]> exchange;
+                    if (closed || cancelled || Thread.currentThread().isInterrupted()) {
+                        exchange = CompletableFuture.failedFuture(failure(
+                                DNSLookupException.Reason.CANCELLED, "CAA lookup cancelled", List.of()));
+                    } else if (available <= 0) {
+                        exchange = CompletableFuture.failedFuture(failure(
+                                DNSLookupException.Reason.TIMEOUT, "CAA lookup deadline exceeded", List.of()));
+                    } else {
+                        exchange = tcp.send(local, remote, data, now + available);
+                    }
+                    slotOwnedByByteExchange = true;
+                    return exchange.whenComplete((bytes, error) -> transportSlots.release());
+                }
+            }
+
+            /** A timer installed on an already completed future cannot reject a late response. */
+            private void checkResponseDeadline(long deadline) throws DNSLookupException {
+                if (closed || cancelled) {
+                    throw failure(DNSLookupException.Reason.CANCELLED, "CAA lookup cancelled", evidence);
+                }
+                if (deadline - System.nanoTime() <= 0 || budget.remaining().isZero()) {
+                    throw failure(DNSLookupException.Reason.TIMEOUT, "CAA lookup deadline exceeded", evidence);
+                }
             }
 
             private void validateRecordCount(Message response) throws DNSLookupException {
@@ -1018,16 +1110,16 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
          * Marks this client closed and cancels its waiting caller futures.
          * Repeated calls are harmless; subsequent lookups fail with CANCELLED.
          *
-         * This does not wait for underlying TCP operations to finish. They remain
-         * bounded by their per-query timeout. dnsjava owns the shared transport,
-         * which must remain usable by other client instances.
+         * Admitted exchanges close their own connections under their deadlines.
+         * Other clients own separate workers and connections.
          */
         @Override
         public void close() {
             closed = true;
+            tcp.close();
             logger.debug("Closing CAA dnsjava client: resolver={} pendingLookups={}", server, pending.size());
             // Registrations racing with shutdown check closed after insertion.
-            for (CompletableFuture<?> future : pending) {
+            for (Future<?> future : pending) {
                 future.cancel(true);
             }
         }

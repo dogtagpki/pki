@@ -29,7 +29,7 @@ python3 tests/caa-plugin/check-reports.py operational --prepare
 mvn -B -ntp -Pacme-dnsjava,acme-caa-tests \
     -pl tests/caa-plugin -am -Dapi.v1=true \
     -Ddnsjava.version="${DNSJAVA_VERSION:-3.7.1}" \
-    -Dtest='CAA*Test,DefaultCAAValidatorTest,DNSJavaCAAProviderTest,DNSJavaCAALimitsTest,!CAADNSSECIntegrationTest' \
+    -Dtest='CAA*Test,DefaultCAAValidatorTest,DNSJavaCAAProviderTest,DNSJavaCAALimitsTest,DNSJavaCAATcpClientTest,!CAADNSSECIntegrationTest' \
     -Dsurefire.failIfNoSpecifiedTests=false test
 python3 tests/caa-plugin/check-reports.py unit
 python3 tests/caa-plugin/check-reports.py operational
@@ -39,6 +39,11 @@ Maven resolves dnsjava through its configured repositories and local cache.
 The first online build also prepares other Maven plugins and dependencies.
 Add `-o` to subsequent Maven commands only after those inputs are cached.
 The report checks reject missing, incomplete, failed or skipped suites.
+
+On an IPv6-capable host, add
+`-DargLine=-Djava.net.preferIPv6Addresses=true` to the Maven command to
+exercise IPv6 loopback. The adapter fixture uses
+`InetAddress.getLoopbackAddress()`, which selects `::1` in this mode.
 
 == Adapter Limits and Capacity Measurements ==
 
@@ -120,9 +125,9 @@ healthy throughput. Percentiles from rows with few successes are not stable
 tail-latency estimates. Raise the paced request count or lower offered load
 to collect more successful samples. Per-operation latency starts when a caller
 invokes the validator. Investigate denials, other errors and failed recovery
-before interpreting a comparison. Inspect the exact message and timing of any
-transport warning; a warning alone does not establish timeout-sweep retention
-as its cause. The paced rate is controlled per caller;
+before interpreting a comparison. Each query opens a TCP connection, so
+include connection and descriptor usage when qualifying sustained load.
+The paced rate is controlled per caller;
 a finite request count does not establish steady-state performance. The validator has its own
 admission limit, so increasing transport capacity above eight while leaving
 validation concurrency at eight need not increase successful throughput.

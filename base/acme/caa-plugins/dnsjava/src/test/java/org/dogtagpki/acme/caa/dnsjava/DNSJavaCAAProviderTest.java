@@ -6,12 +6,16 @@ package org.dogtagpki.acme.caa.dnsjava;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -19,9 +23,13 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -40,6 +48,7 @@ import org.dogtagpki.acme.caa.DNSLookupException;
 import org.dogtagpki.acme.caa.TestCAALookupBudget;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 import org.xbill.DNS.CAARecord;
 import org.xbill.DNS.CNAMERecord;
 import org.xbill.DNS.DNAMERecord;
@@ -59,6 +68,7 @@ import org.xbill.DNS.Record;
 import org.xbill.DNS.RRSIGRecord;
 import org.xbill.DNS.SOARecord;
 import org.xbill.DNS.Section;
+import org.xbill.DNS.SimpleResolver;
 import org.xbill.DNS.TXTRecord;
 import org.xbill.DNS.Type;
 
@@ -1222,14 +1232,20 @@ public class DNSJavaCAAProviderTest {
     }
 
     @Test
-    @Timeout(5)
-    void timesOutOnSilentResolver() throws Exception {
-        try (DNSJavaCAAProviderTestFixture dns =
-                new DNSJavaCAAProviderTestFixture(query -> null);
-                CAADNSClient client = open(dns)) {
-            TestCAALookupBudget limited = new TestCAALookupBudget(
-                    new CAAPolicy.Limits(Duration.ofMillis(300), Duration.ofMillis(150), 2, 1));
-            assertReason(DNSLookupException.Reason.TIMEOUT, () -> client.resolveCaa(NAME, limited));
+    void capacityOneRecoversAfterSilentQueryTimesOut() throws Exception {
+        DNSDomainName silent = new DNSDomainName("silent.customer.test.");
+        try (DNSJavaCAAProviderTestFixture dns = new DNSJavaCAAProviderTestFixture(query -> {
+            if (query.getQuestion().getName().toString().equals(silent.asciiAbsoluteName())) {
+                return null; // Leave this query unanswered and keep the connection open.
+            }
+            return reply(query, Rcode.NOERROR,
+                    caa(NAME.asciiAbsoluteName(), "issuer.test".getBytes(StandardCharsets.US_ASCII)));
+        }); CAADNSClient client = openCapacityOne(dns)) {
+            assertReason(DNSLookupException.Reason.TIMEOUT, () -> client.resolveCaa(silent, budget()));
+
+            // Any capacity rejections while dnsjava expires the silent query must stay off the wire.
+            assertClientRecovers(client);
+            assertEquals(List.of(silent.asciiAbsoluteName(), NAME.asciiAbsoluteName()), dns.names());
         }
     }
 
@@ -1300,9 +1316,8 @@ public class DNSJavaCAAProviderTest {
 
     /**
      * Shutdown during setup must cancel the caller even when its waiting future
-     * is registered after close() returns. The timeout hook runs after the last
-     * pre-transport lifecycle check, so TCP may still start in that case. The
-     * test requires prompt caller cancellation, not an abort of underlying TCP.
+     * would otherwise be registered after close() returns. Both hooks close
+     * before dispatch, so neither may submit a TCP query.
      */
     @Test
     @Timeout(30)
@@ -1323,8 +1338,6 @@ public class DNSJavaCAAProviderTest {
                     @Override
                     public Duration queryTimeout() {
                         if (reserved && closeDuring.equals("timeout")) {
-                            // TCP may start after this hook; registration checks
-                            // must still cancel the waiting caller.
                             client.close();
                         }
                         return delegate.queryTimeout();
@@ -1347,16 +1360,387 @@ public class DNSJavaCAAProviderTest {
                     DNSLookupException error = pending.get(5, TimeUnit.SECONDS);
                     assertEquals(DNSLookupException.Reason.CANCELLED, error.failure().reason(), closeDuring);
                     assertReason(DNSLookupException.Reason.CANCELLED, () -> client.resolveCaa(NAME, capacityBudget()));
-                    // Reservation-time shutdown is followed by another check
-                    // before transport admission. Only that case requires no DNS traffic.
-                    if (closeDuring.equals("reservation")) {
-                        assertTrue(dns.names().isEmpty(), "Reservation-time shutdown must prevent DNS queries");
-                    }
+                    assertTrue(dns.names().isEmpty(), "Setup-time shutdown must prevent DNS queries");
                 } finally {
                     worker.shutdownNow();
                     assertTrue(worker.awaitTermination(3, TimeUnit.SECONDS));
                 }
             }
+        }
+    }
+
+    /** A stale positive duration must not let setup consume an exchange's allowance. */
+    @Test
+    void expiredDispatchDoesNotSendAndReleasesCapacity() throws Exception {
+        for (boolean queryCap : List.of(false, true)) {
+            try (DNSJavaCAAProviderTestFixture dns = new DNSJavaCAAProviderTestFixture(query ->
+                    reply(query, Rcode.NOERROR, caa(NAME.asciiAbsoluteName(),
+                            "issuer.test".getBytes(StandardCharsets.US_ASCII))));
+                    CAADNSClient client = openCapacityOne(dns)) {
+                CAADNSClient.LookupBudget delayed = new CAADNSClient.LookupBudget() {
+                    private boolean reserved;
+
+                    @Override
+                    public Duration remaining() {
+                        return queryCap ? Duration.ofSeconds(5) : Duration.ofMillis(100);
+                    }
+
+                    @Override
+                    public Duration queryTimeout() {
+                        if (reserved) {
+                            try {
+                                Thread.sleep(150);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new IllegalStateException(e);
+                            }
+                        }
+                        return queryCap ? Duration.ofMillis(100) : Duration.ofSeconds(5);
+                    }
+
+                    @Override
+                    public void reserveQuery() {
+                        reserved = true;
+                    }
+                };
+                assertReason(DNSLookupException.Reason.TIMEOUT, () -> client.resolveCaa(NAME, delayed));
+                assertTrue(dns.names().isEmpty(), "Expired setup must not send a DNS query");
+                assertEquals(CAADNSClient.LookupKind.RRSET, client.resolveCaa(NAME, capacityBudget()).kind());
+                assertEquals(List.of(NAME.asciiAbsoluteName()), dns.names(),
+                        "Only the healthy retry may reach the resolver");
+            }
+        }
+    }
+
+    /** Expiry during alias setup must preserve earlier evidence and leave capacity available. */
+    @Test
+    void expiredAliasDispatchPreservesEvidenceWithoutSending() throws Exception {
+        DNSDomainName target = new DNSDomainName("edge.provider.test.");
+        DNSDomainName healthy = new DNSDomainName("healthy.customer.test.");
+        AtomicInteger reservations = new AtomicInteger();
+        AtomicBoolean expired = new AtomicBoolean();
+        try (DNSJavaCAAProviderTestFixture dns = new DNSJavaCAAProviderTestFixture(query -> {
+            String current = query.getQuestion().getName().toString();
+            if (current.equals(NAME.asciiAbsoluteName())) {
+                return reply(query, Rcode.NOERROR, cname(current, target.asciiAbsoluteName()));
+            }
+            if (current.equals(healthy.asciiAbsoluteName())) {
+                return reply(query, Rcode.NOERROR, caa(current, "issuer.test".getBytes(StandardCharsets.US_ASCII)));
+            }
+            return null; // Any incorrectly dispatched alias query keeps the sole slot occupied.
+        }); CAADNSClient client = openCapacityOne(dns)) {
+            CAADNSClient.LookupBudget expiring = new CAADNSClient.LookupBudget() {
+                @Override
+                public Duration remaining() {
+                    return expired.get() ? Duration.ZERO : Duration.ofSeconds(5);
+                }
+
+                @Override
+                public Duration queryTimeout() {
+                    if (reservations.get() == 2) {
+                        expired.set(true);
+                    }
+                    return Duration.ofSeconds(5);
+                }
+
+                @Override
+                public void reserveQuery() {
+                    reservations.incrementAndGet();
+                }
+            };
+            DNSLookupException error = assertThrows(DNSLookupException.class,
+                    () -> client.resolveCaa(NAME, expiring));
+            assertEquals(DNSLookupException.Reason.TIMEOUT, error.failure().reason());
+            assertEquals(2, reservations.get(), "The deadline must expire during the alias follow-up");
+            assertEquals(1, error.failure().partialObservations().size());
+            assertEquals(NAME, error.failure().partialObservations().get(0).question());
+            // The caller can see expiry before the alias worker finishes unwinding.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (true) {
+                try {
+                    assertEquals(CAADNSClient.LookupKind.RRSET, client.resolveCaa(healthy, capacityBudget()).kind());
+                    break;
+                } catch (DNSLookupException e) {
+                    assertEquals(DNSLookupException.Reason.LIMIT_EXCEEDED, e.failure().reason());
+                    assertTrue(System.nanoTime() < deadline, "Expired alias did not release its transport slot");
+                    Thread.sleep(10);
+                }
+            }
+            assertEquals(List.of(NAME.asciiAbsoluteName(), healthy.asciiAbsoluteName()), dns.names());
+        }
+    }
+
+    /** Capacity must return when the byte exchange's socket closes, not after queued parsing. */
+    @Test
+    void capacityReturnsWhenTheSocketCloses() throws Exception {
+        BlockingQueue<Runnable> parsingTasks = new LinkedBlockingQueue<>();
+        Executor parsingExecutor = task -> parsingTasks.add(task);
+        ExecutorService callers = Executors.newFixedThreadPool(2);
+        try (DNSJavaCAAProviderTestFixture dns = new DNSJavaCAAProviderTestFixture(query ->
+                reply(query, Rcode.NOERROR, caa(NAME.asciiAbsoluteName(),
+                        "issuer.test".getBytes(StandardCharsets.US_ASCII))))) {
+            Map<String, String> settings = new HashMap<>(dns.config().settings());
+            settings.put("maxPendingQueries", "1");
+            CAADNSClientProvider.Config config = new CAADNSClientProvider.Config(settings);
+            try (CAADNSClient client = new DNSJavaCAAProvider().open(config, parsingExecutor)) {
+                Future<CAADNSClient.LookupResult> first = callers.submit(
+                        () -> client.resolveCaa(NAME, capacityBudget()));
+                // Parsing is queued only after the byte exchange has closed its socket.
+                Runnable firstParse = parsingTasks.poll(3, TimeUnit.SECONDS);
+                assertNotNull(firstParse, "The first reply did not reach parsing");
+
+                Future<CAADNSClient.LookupResult> second = callers.submit(
+                        () -> client.resolveCaa(NAME, capacityBudget()));
+                Runnable secondParse = parsingTasks.poll(3, TimeUnit.SECONDS);
+                assertNotNull(secondParse, "The second query was not admitted while parsing was held");
+                assertEquals(2, dns.names().size());
+                assertFalse(first.isDone());
+                assertFalse(second.isDone());
+
+                firstParse.run();
+                secondParse.run();
+                assertEquals(CAADNSClient.LookupKind.RRSET, first.get(3, TimeUnit.SECONDS).kind());
+                assertEquals(CAADNSClient.LookupKind.RRSET, second.get(3, TimeUnit.SECONDS).kind());
+            }
+        } finally {
+            callers.shutdownNow();
+            assertTrue(callers.awaitTermination(3, TimeUnit.SECONDS));
+        }
+    }
+
+    /** A separate JVM keeps the blocked common pool isolated from the other tests. */
+    @Test
+    @Timeout(20)
+    void defaultLookupsDoNotDependOnTheCommonPool(@TempDir Path directory) throws Exception {
+        Path output = directory.resolve("common-pool-probe.log");
+        String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+        Process probe = new ProcessBuilder(java, "-Djava.util.concurrent.ForkJoinPool.common.parallelism=2",
+                "-cp", classpath, CommonPoolProbe.class.getName())
+                .redirectErrorStream(true)
+                .redirectOutput(output.toFile())
+                .start();
+        try {
+            assertTrue(probe.waitFor(10, TimeUnit.SECONDS), "Common-pool probe did not finish");
+            assertEquals(0, probe.exitValue(), Files.readString(output));
+        } finally {
+            probe.destroyForcibly();
+            probe.waitFor(3, TimeUnit.SECONDS);
+        }
+    }
+
+    /** A default dnsjava client must remain independent of an active CAA exchange. */
+    @Test
+    @Timeout(20)
+    void defaultDnsjavaQueriesUseASeparateConnection() throws Exception {
+        DNSDomainName other = new DNSDomainName("other.customer.test.");
+        AtomicInteger heldId = new AtomicInteger();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (DNSJavaCAAProviderTestFixture dns = DNSJavaCAAProviderTestFixture.concurrentReplies(query -> {
+            if (query.getQuestion().getName().toString().equals(NAME.asciiAbsoluteName())) {
+                heldId.set(query.getHeader().getID());
+                entered.countDown();
+                try {
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+            }
+            return reply(query, Rcode.NOERROR, caa(query.getQuestion().getName().toString(),
+                    "issuer.test".getBytes(StandardCharsets.US_ASCII)));
+        }); CAADNSClient client = open(dns)) {
+            try {
+                Future<CAADNSClient.LookupResult> held = worker.submit(() -> client.resolveCaa(NAME, capacityBudget()));
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                SimpleResolver resolver = new SimpleResolver(new InetSocketAddress(
+                        dns.config().settings().get("server"), Integer.parseInt(dns.config().settings().get("port"))));
+                resolver.setTCP(true);
+                resolver.setTimeout(Duration.ofSeconds(3));
+                Message query = Message.newQuery(
+                        Record.newRecord(name(other.asciiAbsoluteName()), Type.CAA, DClass.IN));
+                query.getHeader().setID(heldId.get());
+                Message answer = resolver.sendAsync(query).toCompletableFuture().get(3, TimeUnit.SECONDS);
+                assertEquals(query.getQuestion(), answer.getQuestion());
+                assertFalse(held.isDone(), "The unrelated reply must leave the CAA query pending");
+
+                release.countDown();
+                assertEquals(CAADNSClient.LookupKind.RRSET, held.get(3, TimeUnit.SECONDS).kind());
+            } finally {
+                release.countDown();
+            }
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+            assertTrue(worker.awaitTermination(3, TimeUnit.SECONDS));
+        }
+    }
+
+    /** Shutdown must not wait behind a dispatch, and a paused dispatch must refuse after close. */
+    @Test
+    @Timeout(20)
+    void shutdownRefusesPausedDispatchWithoutWaiting() throws Exception {
+        CountDownLatch atDispatch = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        CountDownLatch closeReturned = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        try (DNSJavaCAAProviderTestFixture dns = new DNSJavaCAAProviderTestFixture(query -> null);
+                CAADNSClient client = open(dns)) {
+            CAADNSClient.LookupBudget paused = new CAADNSClient.LookupBudget() {
+                private int reads;
+                private boolean reserved;
+
+                @Override
+                public Duration remaining() {
+                    if (reserved && ++reads == 2) {
+                        atDispatch.countDown();
+                        try {
+                            assertTrue(resume.await(10, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException(e);
+                        }
+                    }
+                    return Duration.ofSeconds(10);
+                }
+
+                @Override
+                public Duration queryTimeout() {
+                    return Duration.ofSeconds(10);
+                }
+
+                @Override
+                public void reserveQuery() {
+                    reserved = true;
+                }
+            };
+            Thread caller = new Thread(() -> {
+                try {
+                    assertReason(DNSLookupException.Reason.CANCELLED, () -> client.resolveCaa(NAME, paused));
+                } catch (Throwable e) {
+                    failure.set(e);
+                }
+            });
+            Thread closing = new Thread(() -> {
+                client.close();
+                closeReturned.countDown();
+            });
+            try {
+                caller.start();
+                assertTrue(atDispatch.await(3, TimeUnit.SECONDS));
+                closing.start();
+                // close() sets the closed flag and shuts down transport admission
+                // without waiting behind any lookup's dispatch lock.
+                assertTrue(closeReturned.await(3, TimeUnit.SECONDS),
+                        "close() must not wait behind another lookup's dispatch");
+                resume.countDown();
+                caller.join(3000);
+                assertFalse(caller.isAlive());
+                assertNull(failure.get());
+                assertTrue(dns.names().isEmpty(), "The refused dispatch must not reach the resolver");
+            } finally {
+                resume.countDown();
+                closing.join(3000);
+                caller.join(3000);
+            }
+        }
+    }
+
+    /** A lookup finishing its cancellation must not wait behind another lookup's dispatch. */
+    @Test
+    @Timeout(20)
+    void interruptedCallerFinishesWhileAnotherLookupIsDispatching() throws Exception {
+        DNSDomainName silent = new DNSDomainName("silent.customer.test.");
+        CountDownLatch received = new CountDownLatch(1);
+        CountDownLatch atDispatch = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        CountDownLatch cancelled = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        ExecutorService dispatchHolder = Executors.newSingleThreadExecutor();
+        try (DNSJavaCAAProviderTestFixture dns = new DNSJavaCAAProviderTestFixture(query -> {
+            if (query.getQuestion().getName().toString().equals(silent.asciiAbsoluteName())) {
+                received.countDown();
+                return null;
+            }
+            return reply(query, Rcode.NOERROR, caa(query.getQuestion().getName().toString(),
+                    "issuer.test".getBytes(StandardCharsets.US_ASCII)));
+        })) {
+            Map<String, String> settings = new HashMap<>(dns.config().settings());
+            settings.put("maxPendingQueries", "2");
+            try (CAADNSClient client = new DNSJavaCAAProvider()
+                    .open(new CAADNSClientProvider.Config(settings))) {
+                Thread caller = new Thread(() -> {
+                    try {
+                        assertReason(DNSLookupException.Reason.CANCELLED,
+                                () -> client.resolveCaa(silent, capacityBudget()));
+                    } catch (Throwable e) {
+                        failure.set(e);
+                    } finally {
+                        cancelled.countDown();
+                    }
+                });
+                CAADNSClient.LookupBudget paused = new CAADNSClient.LookupBudget() {
+                    private int reads;
+                    private boolean reserved;
+
+                    @Override
+                    public Duration remaining() {
+                        // Pause inside the second lookup's byte-transport hook,
+                        // after the first lookup has reached the DNS fixture.
+                        if (reserved && ++reads == 2) {
+                            atDispatch.countDown();
+                            try {
+                                assertTrue(resume.await(10, TimeUnit.SECONDS));
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new IllegalStateException(e);
+                            }
+                        }
+                        return Duration.ofSeconds(10);
+                    }
+
+                    @Override
+                    public Duration queryTimeout() {
+                        return Duration.ofSeconds(10);
+                    }
+
+                    @Override
+                    public void reserveQuery() {
+                        reserved = true;
+                    }
+                };
+                try {
+                    caller.start();
+                    assertTrue(received.await(3, TimeUnit.SECONDS), "The first query must reach the resolver");
+                    Future<CAADNSClient.LookupResult> holdingDispatch = dispatchHolder.submit(
+                            () -> client.resolveCaa(NAME, paused));
+                    assertTrue(atDispatch.await(3, TimeUnit.SECONDS));
+
+                    // Interrupt an admitted caller while the other dispatch is
+                    // paused. Cancellation must finish without releasing that pause.
+                    caller.interrupt();
+                    assertTrue(cancelled.await(3, TimeUnit.SECONDS),
+                            "Cancellation must not wait behind another lookup's dispatch");
+                    assertNull(failure.get());
+                    assertFalse(holdingDispatch.isDone());
+                    assertEquals(1, resume.getCount());
+
+                    resume.countDown();
+                    assertEquals(CAADNSClient.LookupKind.RRSET, holdingDispatch.get(3, TimeUnit.SECONDS).kind());
+                    caller.join(3000);
+                    assertFalse(caller.isAlive());
+                } finally {
+                    resume.countDown();
+                    caller.interrupt();
+                    caller.join(3000);
+                }
+            }
+        } finally {
+            resume.countDown();
+            dispatchHolder.shutdownNow();
+            assertTrue(dispatchHolder.awaitTermination(3, TimeUnit.SECONDS));
         }
     }
 
@@ -1693,20 +2077,7 @@ public class DNSJavaCAAProviderTest {
                 caller.join(3000);
             }
 
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (true) {
-                try {
-                    assertEquals(CAADNSClient.LookupKind.RRSET,
-                            client.resolveCaa(NAME, budget()).kind());
-                    break;
-                } catch (DNSLookupException e) {
-                    if (e.failure().reason() != DNSLookupException.Reason.LIMIT_EXCEEDED
-                            || System.nanoTime() >= deadline) {
-                        throw e;
-                    }
-                    Thread.sleep(10);
-                }
-            }
+            assertClientRecovers(client);
         }
     }
 
@@ -1933,6 +2304,64 @@ public class DNSJavaCAAProviderTest {
         Map<String, String> settings = new HashMap<>(fixture.config().settings());
         settings.put("maxPendingQueries", "1");
         return new DNSJavaCAAProvider().open(new CAADNSClientProvider.Config(settings));
+    }
+
+    /** Invoked in a child JVM so shared-pool starvation cannot affect the unit runner. */
+    public static class CommonPoolProbe {
+        public static void main(String[] args) throws Exception {
+            ForkJoinPool pool = ForkJoinPool.commonPool();
+            // With one worker, Java 21 substitutes per-task threads for CompletableFuture work.
+            assertEquals(2, pool.getParallelism());
+            CountDownLatch blocked = new CountDownLatch(2);
+            CountDownLatch release = new CountDownLatch(1);
+            List<Future<?>> blockers = new ArrayList<>();
+            for (int index = 0; index < 2; index++) {
+                blockers.add(pool.submit(() -> {
+                    blocked.countDown();
+                    assertTrue(release.await(15, TimeUnit.SECONDS));
+                    return null;
+                }));
+            }
+            DNSDomainName alias = new DNSDomainName("alias.customer.test.");
+            try (DNSJavaCAAProviderTestFixture dns = new DNSJavaCAAProviderTestFixture(query -> {
+                String owner = query.getQuestion().getName().toString();
+                if (owner.equals(alias.asciiAbsoluteName())) {
+                    return reply(query, Rcode.NOERROR, cname(owner, NAME.asciiAbsoluteName()));
+                }
+                return reply(query, Rcode.NOERROR, caa(owner, "issuer.test".getBytes(StandardCharsets.US_ASCII)));
+            }); CAADNSClient client = openCapacityOne(dns)) {
+                assertTrue(blocked.await(3, TimeUnit.SECONDS));
+                CAAPolicy.Limits limits = new CAAPolicy.Limits(
+                        Duration.ofSeconds(5), Duration.ofSeconds(3), 4, 1);
+                for (DNSDomainName candidate : List.of(NAME, alias)) {
+                    CAADNSClient.LookupResult result = client.resolveCaa(candidate, new TestCAALookupBudget(limits));
+                    assertEquals(CAADNSClient.LookupKind.RRSET, result.kind());
+                }
+                assertEquals(List.of(NAME.asciiAbsoluteName(), alias.asciiAbsoluteName(),
+                        NAME.asciiAbsoluteName()), dns.names());
+            } finally {
+                release.countDown();
+                for (Future<?> blocker : blockers) {
+                    blocker.get(3, TimeUnit.SECONDS);
+                }
+            }
+        }
+    }
+
+    private static void assertClientRecovers(CAADNSClient client) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (true) {
+            try {
+                assertEquals(CAADNSClient.LookupKind.RRSET, client.resolveCaa(NAME, budget()).kind());
+                return;
+            } catch (DNSLookupException e) {
+                if (e.failure().reason() != DNSLookupException.Reason.LIMIT_EXCEEDED
+                        || System.nanoTime() >= deadline) {
+                    throw e;
+                }
+                Thread.sleep(10);
+            }
+        }
     }
 
     private static TestCAALookupBudget budget() {
