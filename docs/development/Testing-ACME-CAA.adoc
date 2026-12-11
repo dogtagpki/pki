@@ -1,0 +1,297 @@
+= Testing ACME CAA =
+
+== Scope ==
+
+These instructions cover the shared CAA policy engine and optional dnsjava
+adapter. The adapter is disabled by default. Building it does not enable CAA
+enforcement in ACME. Installed enrollment and enforcement testing requires
+the separate ACME integration.
+
+Start with the normal prerequisites in link:Building_PKI.md[Building PKI].
+Maven resolves the adapter dependency through its configured repositories
+and local cache; no manual JAR preparation is needed for these tests.
+
+== Maven Tests ==
+
+Run the core tests without either optional profile:
+
+....
+mvn -B -ntp -pl base/acme -am -Dapi.v1=true \
+    -Dtest='CAA*Test,DefaultCAAValidatorTest' \
+    -Dsurefire.failIfNoSpecifiedTests=false test
+....
+
+To test the adapter and its controlled TCP responses, select both profiles:
+
+....
+python3 tests/caa-plugin/check-reports.py unit --prepare
+python3 tests/caa-plugin/check-reports.py operational --prepare
+mvn -B -ntp -Pacme-dnsjava,acme-caa-tests \
+    -pl tests/caa-plugin -am -Dapi.v1=true \
+    -Ddnsjava.version="${DNSJAVA_VERSION:-3.7.1}" \
+    -Dtest='CAA*Test,DefaultCAAValidatorTest,DNSJavaCAAProviderTest,DNSJavaCAALimitsTest,DNSJavaCAATcpClientTest,!CAADNSSECIntegrationTest' \
+    -Dsurefire.failIfNoSpecifiedTests=false test
+python3 tests/caa-plugin/check-reports.py unit
+python3 tests/caa-plugin/check-reports.py operational
+....
+
+Maven resolves dnsjava through its configured repositories and local cache.
+The first online build also prepares other Maven plugins and dependencies.
+Add `-o` to subsequent Maven commands only after those inputs are cached.
+The report checks reject missing, incomplete, failed or skipped suites.
+
+On an IPv6-capable host, add
+`-DargLine=-Djava.net.preferIPv6Addresses=true` to the Maven command to
+exercise IPv6 loopback. The adapter fixture uses
+`InetAddress.getLoopbackAddress()`, which selects `::1` in this mode.
+
+== Adapter Limits and Capacity Measurements ==
+
+`DNSJavaCAALimitsTest` establishes the supported boundary behavior:
+
+* Complete RRsets at 1023 and 1024 records are preserved; 1025 records are
+  rejected. Different value sizes and records spread across answer,
+  authority and additional sections exercise record counts independently
+  of one particular wire shape.
+* Chains around the 16-redirect boundary cover CNAME, DNAME and mixed
+  aliases, within one response and across responses, ending in either
+  CAA records or established absence. Mixed alias cycles must fail.
+* EDE diagnostic boundaries cover missing/empty text, control characters,
+  Unicode and truncation without losing the numeric code or splitting a
+  supplementary character.
+* The transport configuration accepts 1 and 1024, rejects invalid values,
+  and sends no queries during initialization. This does not qualify 1024
+  concurrent operations.
+
+These tests establish correctness and a supported envelope. They do not
+show that the chosen ceilings are production optima. Generous timeouts isolate
+record and redirect counts from CI worker speed; admission under a count limit
+does not guarantee completion within the default timeouts. The 16-hop allowance
+follows dnsjava's initial default. The 1024-record ceiling bounds processing
+after parsing; the diagnostic cap of 1024 UTF-16 code units is a retention policy.
+The transport default of eight matches the validator's initial concurrency
+and remains provisional. Its configurable maximum of 1024 is an
+administrative ceiling. All limits apply to their documented instance,
+not to aggregate work across every client in a process.
+
+=== Optional Capacity Profile ===
+
+`DNSJavaCAAProviderTest` verifies that capacity rejection preserves the query
+budget and that pre-send failures release transport slots. The optional profile
+adds concurrent workload and recovery measurements to those required unit checks.
+
+Run this separately from the required suites. It compares capacities
+against single-name validations using a controlled TCP fixture, with
+fast, delayed, silent and mixed replies. The mixed workload includes
+timeouts and larger RRsets. Burst and paced callers expose rejection
+and recovery behavior without adding performance assertions to CI.
+
+....
+mvn -B -ntp -Pacme-dnsjava \
+    -pl base/acme/caa-plugins/dnsjava -am -Dapi.v1=true \
+    -Ddnsjava.version="${DNSJAVA_VERSION:-3.7.1}" \
+    -Dtest=DNSJavaCAACapacityProfileTest \
+    -Dsurefire.failIfNoSpecifiedTests=false \
+    -Dcaa.test.capacityProfile=true \
+    -Dcaa.capacityProfile.capacities=1,2,4,8,16,32 \
+    -Dcaa.capacityProfile.callers=32 \
+    -Dcaa.capacityProfile.requests=256 \
+    -Dcaa.capacityProfile.validationConcurrency=8 \
+    -Dcaa.capacityProfile.queryTimeoutMillis=200 \
+    -Dcaa.capacityProfile.replyDelayMillis=20 \
+    -Dcaa.capacityProfile.largeRrsetRecords=64 \
+    -Dcaa.capacityProfile.pacedGapMillis=10 test
+....
+
+The command shows the defaults. Capacities and validation concurrency
+accept 1 through 1024, callers 1 through 128, requests 1 through 100000,
+query timeout and reply delay 1 through 5000 milliseconds, paced gap
+1 through 1000 milliseconds, and large RRsets 1 through 1024 records.
+Rows have a 60-second completion bound;
+reduce the request count for slow, low-concurrency profiles. The whole
+profile also has a ten-minute bound. Invalid settings fail the run.
+
+Results and the selected parameters are written under
+`base/acme/caa-plugins/dnsjava/target/` as `caa-capacity-profile.csv` and
+`caa-capacity-profile.properties`. The CSV reports success, denial,
+limit-exhaustion, timeout and other failure counts, observed DNS queries,
+successful-operation p50/p95/p99 latency, error p95 latency, successful
+validations per second, and time to recover after healthy replies resume.
+`NaN` means no samples in that latency category. A failed recovery is
+reported explicitly rather than treated as a successful measurement.
+
+Keep rejection counts alongside latency: fast rejection does not demonstrate
+healthy throughput. Percentiles from rows with few successes are not stable
+tail-latency estimates. Raise the paced request count or lower offered load
+to collect more successful samples. Per-operation latency starts when a caller
+invokes the validator. Investigate denials, other errors and failed recovery
+before interpreting a comparison. Each query opens a TCP connection, so
+include connection and descriptor usage when qualifying sustained load.
+The paced rate is controlled per caller;
+a finite request count does not establish steady-state performance. The validator has its own
+admission limit, so increasing transport capacity above eight while leaving
+validation concurrency at eight need not increase successful throughput.
+Repeat with different validation concurrency to examine that interaction.
+
+Resource deltas cover the whole JVM, including the DNS fixture and its
+workers. Heap deltas can be negative after GC; unavailable descriptor
+counts are reported as -1. Limit-summary logging is suppressed through
+the project's JUL binding and restored afterwards. These results exclude
+normal rejection-log overhead. They do not isolate adapter allocation or
+establish a production capacity limit.
+
+Deployment calibration still needs representative SAN shapes, resolver
+DNSSEC work, warm/cold caches, upstream latency and longer sustained runs.
+Use a private resolver fixture for those measurements. This loopback
+profile does not exercise real DNSSEC validation, public DNS or issuance.
+
+== Build Binaries or Local RPMs ==
+
+The `build.sh` route uses a supplied JAR/POM instead of a dependency RPM.
+Downloads happen before source generation; the RPM build does not fetch
+dnsjava from the network.
+
+=== Select a Reusable Input Directory ===
+
+Run commands from the repository root. For the public 3.7.1 artifact:
+
+....
+export DNSJAVA_VERSION=3.7.1
+export DNSJAVA_INPUT_DIR="$HOME/.cache/pki/dnsjava/$DNSJAVA_VERSION"
+mkdir -p "$DNSJAVA_INPUT_DIR"
+....
+
+These variables select inputs for the commands in this guide. They do not
+enable the adapter, and `build.sh` does not read them automatically. You can
+set them in your shell or local devcontainer configuration. Use a persistent
+cache location when recreating containers. `DNSJAVA_INPUT_DIR` must contain
+`dnsjava-$DNSJAVA_VERSION.jar` and its matching POM directly. For an existing
+Maven cache, use the version directory, for example
+`$HOME/.m2/repository/dnsjava/dnsjava/$DNSJAVA_VERSION`, rather than the
+repository root. Another verified directory with those flat filenames also
+works.
+
+=== Prepare the Public Artifact Once ===
+
+Skip the downloads if the selected directory already contains the matching
+files. The following URLs apply specifically to public 3.7.1:
+
+....
+curl --fail --location --show-error \
+    --output "$DNSJAVA_INPUT_DIR/dnsjava-$DNSJAVA_VERSION.jar" \
+    "https://repo.maven.apache.org/maven2/dnsjava/dnsjava/$DNSJAVA_VERSION/dnsjava-$DNSJAVA_VERSION.jar"
+curl --fail --location --show-error \
+    --output "$DNSJAVA_INPUT_DIR/dnsjava-$DNSJAVA_VERSION.pom" \
+    "https://repo.maven.apache.org/maven2/dnsjava/dnsjava/$DNSJAVA_VERSION/dnsjava-$DNSJAVA_VERSION.pom"
+....
+
+Verify the selected JAR and POM even when the downloads were skipped:
+
+....
+(
+    cd "$DNSJAVA_INPUT_DIR" && sha256sum --check <<'CHECKSUMS'
+aaa254e46bc92161296ac52678e617e028c62947fface075508df2210875558c  dnsjava-3.7.1.jar
+293da64c617570298d367c1e9822fbf739ae3b5e4a797b672e7e8642fa28e016  dnsjava-3.7.1.pom
+CHECKSUMS
+)
+....
+
+Require both checksum checks to pass before continuing. Alternatively, use
+an approved artifact pair and its corresponding verified checksums. A PNC
+artifact retains its original version, such as `3.7.1.redhat-00002`; do not
+rename it to the public version or apply the public checksums to it.
+
+The minimum version is 3.7.1. Local RPM source generation accepts versions
+of the form `X.Y.Z` or `X.Y.Z.redhat-NNNNN` and selects that version for XMvn.
+The build script, RPM spec and adapter CMake configuration reject older
+versions. Plain Maven uses the selected `dnsjava.version` without a separate
+minimum-version check; keep any override at 3.7.1 or newer.
+For plain Maven tests of a PNC artifact, its matching JAR/POM must also be
+available through Maven's configured repositories or cache. Setting an input
+directory alone does not register an artifact with plain Maven.
+
+=== Supply the Inputs to This Checkout ===
+
+Copy only the runtime JAR and its matching POM:
+
+....
+mkdir -p base/acme/lib
+cp "$DNSJAVA_INPUT_DIR/dnsjava-$DNSJAVA_VERSION.jar" \
+    "$DNSJAVA_INPUT_DIR/dnsjava-$DNSJAVA_VERSION.pom" base/acme/lib/
+....
+
+Keep exactly one runtime JAR in `base/acme/lib`; do not add sources or
+javadoc JARs. This directory is ignored by Git. A new checkout needs the
+copy step again, but can reuse the same verified cache. When changing
+versions, move the old inputs out of this directory and use a fresh build
+working directory.
+
+For direct CMake builds, `-DDNSJAVA_JAR=/absolute/path/to/dnsjava.jar`
+explicitly overrides bundled and system discovery. This setting remains in
+`CMakeCache.txt` when the build directory is reused. To return to automatic
+discovery, reconfigure with `cmake -U DNSJAVA_JAR -S . -B BUILD_DIR`, using
+the existing build directory and its normal configuration options. Use a
+fresh build directory when changing between bundled and system modes.
+System mode links to the external JAR; keep that file installed for as long
+as the adapter uses it. Enabled RPM builds use private bundling instead.
+
+=== Build ===
+
+Build binaries or local RPMs with explicit enablement:
+
+....
+./build.sh --with-acme-dnsjava dist
+./build.sh --with-acme-dnsjava rpm
+....
+
+Enabled source generation includes the selected JAR/POM even with
+`--source-tag=HEAD`. The spec registers those inputs with build-local XMvn
+metadata, so an SRPM can rebuild offline with normal PKI build dependencies
+installed. No global dnsjava Maven metadata or dependency RPM is installed.
+Default builds omit the adapter and prepared dnsjava inputs.
+
+Inspect the resulting ACME RPM for the adapter JAR, a real private
+`WEB-INF/lib/dnsjava.jar`, the embedded license and `bundled(dnsjava)`.
+Its requirements must not include an external dnsjava package. After
+installing matching PKI RPMs in a disposable test environment, verify that
+the runtime JAR's checksum still matches the selected input and that the
+provider loads from the installed ACME classpath.
+
+== Optional DNSSEC Fixture ==
+
+The private DNSSEC tests require BIND, its DNSSEC signing utilities,
+Unbound and Python 3. They start test daemons on ephemeral loopback ports
+without changing the host resolver configuration or system trust anchors.
+
+....
+python3 tests/caa-plugin/check-reports.py dnssec --prepare
+mvn -B -ntp -Pacme-dnsjava,acme-caa-tests \
+    -pl tests/caa-plugin -am -Dapi.v1=true \
+    -Ddnsjava.version="${DNSJAVA_VERSION:-3.7.1}" \
+    -Dcaa.test.dnssec=true -Dtest=CAADNSSECIntegrationTest \
+    -Dsurefire.failIfNoSpecifiedTests=false test
+python3 tests/caa-plugin/check-reports.py dnssec
+....
+
+Missing tools fail an explicitly enabled fixture run. Without opt-in, this
+suite is skipped and does not establish DNSSEC coverage. Fixture results
+are separate from installed ACME enrollment tests and product qualification.
+
+== Product Builds and Review ==
+
+Official RHCS builds obtain their approved dependency through downstream
+lookaside and bundle the PNC JAR privately in the ACME webapp. No separate
+dnsjava dependency RPM is required. Ordinary PKI and IdM builds leave the
+adapter disabled and omit both the adapter and its dependency.
+
+These local developer instructions do not replace the product build
+process. Validate the exact source-generation, spec and build mode used by
+the target release. A Fedora build does not qualify the RHCS/RHEL path,
+and a trial using a different downstream spec does not validate this
+upstream spec. Local bundled RPM testing is also separate from distributing
+prebuilt binaries through Fedora.
+
+Security-sensitive: dependency provenance, provider loading, DNS response
+handling and delegated DNSSEC trust require focused review. Passing these
+tests does not establish complete CAA enforcement, public-trust compliance,
+upgrade behavior or FIPS qualification.

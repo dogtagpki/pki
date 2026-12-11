@@ -34,9 +34,10 @@ import java.util.Optional;
  * A client is opened once for a configured provider and owned through the
  * validator's lifecycle. It supports concurrent calls with separate attempt
  * budgets. Resolver configuration remains fixed until the client is replaced.
- * Each call charges queries to its supplied budget and must honor deadlines
- * and cancellation in the underlying transport. Alias handling belongs to the
- * adapter; the engine only supplies the shared query and time budget.
+ * Each call charges queries to its supplied budget and applies the smaller
+ * of the per-query timeout and remaining attempt time to each exchange.
+ * Expiry or cancellation ends the caller's wait and stops further queries
+ * for that lookup. The adapter owns alias handling.
  */
 public interface CAADNSClient extends AutoCloseable {
     /**
@@ -55,9 +56,9 @@ public interface CAADNSClient extends AutoCloseable {
 
     /**
      * Rejects new lookups and cancels waiting callers. Must be idempotent and
-     * safe alongside active calls. Library-owned transport operations may
-     * finish separately under their query timeouts; they must remain bounded.
-     * The host does not wait for transport cleanup before returning from close().
+     * safe alongside active calls. Return without waiting for library-owned
+     * transport operations to finish. Their number must remain bounded until
+     * cleanup completes.
      */
     void close();
 

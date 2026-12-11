@@ -166,6 +166,22 @@ ExcludeArch: i686
 # Don't build console unless --with console is specified.
 %bcond_with console
 
+# Build the optional ACME DNS adapter only with approved dnsjava build inputs.
+%bcond_with acme_dnsjava
+%global dnsjava_version 3.7.1
+%global dnsjava_upstream_version 3.7.1
+%if %{with acme_dnsjava}
+# Keep the supplied runtime JAR byte-identical for artifact provenance checks.
+# BRP repacking changes its checksum, so restore only ACME's private copy
+# after normal processing. Other JARs retain normal distribution processing.
+%global __os_install_post %{__os_install_post}\
+    install -pm 0644 "%{_builddir}/%{buildsubdir}/base/acme/lib/dnsjava-%{dnsjava_version}.jar" "%{buildroot}%{_datadir}/pki/acme/webapps/acme/WEB-INF/lib/dnsjava.jar"\
+%{nil}
+%endif
+%if %{with acme_dnsjava} && ! %{with acme}
+%{error:acme_dnsjava requires the acme package}
+%endif
+
 %if ! %{with debug}
 %define debug_package %{nil}
 %endif
@@ -232,7 +248,7 @@ BuildRequires:    xmvn-tools
 %endif
 BuildRequires:    javapackages-tools
 
-%if %{without runtime_deps}
+%if %{without runtime_deps} || (%{with acme_dnsjava} && %{with xmvn})
 BuildRequires:    xmlstarlet
 %endif
 
@@ -787,6 +803,10 @@ Obsoletes:        pki-acme < %{version}-%{release}
 Provides:         pki-acme = %{version}-%{release}
 
 Requires:         %{product_id}-server = %{version}-%{release}
+%if %{with acme_dnsjava}
+License:          GPL-2.0-only AND LGPL-2.0-only AND BSD-3-Clause
+Provides:         bundled(dnsjava) = %{dnsjava_upstream_version}
+%endif
 
 %description -n   %{product_id}-acme
 %{product_name} ACME responder is a service that provides an automatic certificate
@@ -1121,6 +1141,30 @@ This package provides test suite for %{product_name}.
 
 %autosetup -n pki-%{full_version} -p 1
 
+%if %{with acme_dnsjava}
+# Check the POM coordinates and version, and extract the embedded JAR license.
+# Verify input checksums before supplying the JAR/POM to this build.
+%{python3} - "%{dnsjava_version}" <<'PYTHON'
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+from zipfile import ZipFile
+
+version = sys.argv[1]
+if tuple(int(part) for part in version.split('.redhat-')[0].split('.')) < (3, 7, 1):
+    raise SystemExit('The ACME adapter requires dnsjava 3.7.1 or newer')
+base = Path('base/acme/lib')
+pom = ET.parse(base / ('dnsjava-' + version + '.pom')).getroot()
+ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
+identity = tuple(pom.findtext('m:' + field, namespaces=ns)
+                 for field in ('groupId', 'artifactId', 'version'))
+if identity != ('dnsjava', 'dnsjava', version):
+    raise SystemExit('Supplied dnsjava POM does not match the selected artifact')
+with ZipFile(base / ('dnsjava-' + version + '.jar')) as archive:
+    Path('dnsjava-LICENSE').write_bytes(archive.read('META-INF/LICENSE'))
+PYTHON
+%endif
+
 %if %{without runtime_deps}
 
 if [ -d base/common/lib ]
@@ -1231,10 +1275,12 @@ fi
 %if 0%{?fedora} >= %{fedora_tomcat9_cutoff} || 0%{?rhel} >= %{rhel_tomcat9_cutoff}
 
 # migrate PKI sources to Jakarta for Tomcat 10
+# Leave the supplied ACME dependency untouched to preserve its approved bytes.
 javax2jakarta \
     -logLevel=FINE \
     -profile=EE \
     -exclude=./base/tomcat-9.0 \
+    -exclude=./base/acme/lib \
     ./base \
     ./base
 
@@ -1534,6 +1580,9 @@ fi
 %mvn_file org.dogtagpki.pki:pki-tks               pki/pki-tks
 %mvn_file org.dogtagpki.pki:pki-tps               pki/pki-tps
 %mvn_file org.dogtagpki.pki:pki-acme              pki/pki-acme
+%if %{with acme_dnsjava}
+%mvn_file org.dogtagpki.pki:pki-acme-dnsjava      pki/pki-acme-dnsjava
+%endif
 %mvn_file org.dogtagpki.pki:pki-est               pki/pki-est
 
 %if %{with console}
@@ -1559,11 +1608,25 @@ fi
 %mvn_package org.dogtagpki.pki:pki-ocsp           pki-ocsp
 %mvn_package org.dogtagpki.pki:pki-tks            pki-tks
 %mvn_package org.dogtagpki.pki:pki-tps            pki-tps
+# Shared test fixtures are reactor-only inputs, never product runtime artifacts.
+%if %{with acme_dnsjava}
+%mvn_package org.dogtagpki.pki:pki-acme:jar:tests __noinstall
+%endif
 %mvn_package org.dogtagpki.pki:pki-acme           pki-acme
+%if %{with acme_dnsjava}
+%mvn_package org.dogtagpki.pki:pki-acme-dnsjava   pki-acme
+%endif
 %mvn_package org.dogtagpki.pki:pki-est            pki-est
 
 %if %{with console}
 %mvn_package org.dogtagpki.pki:pki-console        pki-console
+%endif
+
+%if %{with acme_dnsjava}
+# Register a build-local input, without installing a separate Maven artifact.
+%mvn_artifact base/acme/lib/dnsjava-%{dnsjava_version}.pom base/acme/lib/dnsjava-%{dnsjava_version}.jar
+%mvn_config resolverSettings/metadataRepositories/repository "$PWD/.xmvn-reactor"
+%mvn_package dnsjava:dnsjava __noinstall
 %endif
 
 %if 0%{?fedora}
@@ -1590,7 +1653,7 @@ export JAVA_HOME=%{java_home}
 %if %{with xmvn}
 # build Java binaries and run unit tests with XMvn
 
-%mvn_build %{!?with_test:-f} -j -- -Dapi.v1=%{?with_apiv1:true}%{!?with_apiv1:false}
+%mvn_build %{!?with_test:-f} -j -- %{?with_acme_dnsjava:-Pacme-dnsjava -Ddnsjava.version=%{dnsjava_version}} -Dapi.v1=%{?with_apiv1:true}%{!?with_apiv1:false}
 
 # create links to XMvn-built JAR files for CMake
 mkdir -p %{_vpath_builddir}/dist
@@ -1636,6 +1699,9 @@ ln -sf ../../base/tps/target/pki-tps.jar
 
 %if %{with acme}
 ln -sf ../../base/acme/target/pki-acme.jar
+%if %{with acme_dnsjava}
+ln -sf ../../base/acme/caa-plugins/dnsjava/target/pki-acme-dnsjava.jar
+%endif
 %endif
 
 %if %{with est}
@@ -1695,6 +1761,7 @@ pkgs=base\
     %{?with_xmvn:--without-java} \
     --with-pkgs=$pkgs \
     %{?with_console:--with-console} \
+    %{?with_acme_dnsjava:--with-acme-dnsjava} \
     --without-test \
     %{!?with_apiv1:--without-apiv1} \
     dist
@@ -1730,6 +1797,17 @@ fi
     --work-dir=%{_vpath_builddir} \
     --install-dir=%{buildroot} \
     install
+
+%if %{with acme_dnsjava}
+# CMake installs the bundled file in both Java build modes. The adapter's
+# Maven metadata must not generate a dependency on an external dnsjava RPM.
+# Adjust XMvn package metadata only; the source POM retains the dependency.
+%if %{with xmvn}
+xmlstarlet edit --inplace \
+    -d "//_:dependency[_:groupId='dnsjava' and _:artifactId='dnsjava']" \
+    %{buildroot}%{_datadir}/maven-metadata/%{name}-pki-acme.xml
+%endif
+%endif
 
 %if %{without runtime_deps}
 
@@ -2350,10 +2428,16 @@ fi
 %files -n %{product_id}-acme %{?with_xmvn:-f .mfiles-pki-acme}
 ################################################################################
 
+%if %{with acme_dnsjava}
+%license dnsjava-LICENSE
+%endif
 %{_datadir}/pki/acme/
 
 %if %{without xmvn}
 %{_javadir}/pki/pki-acme.jar
+%if %{with acme_dnsjava}
+%{_javadir}/pki/pki-acme-dnsjava.jar
+%endif
 %endif
 
 # with acme

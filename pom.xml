@@ -19,6 +19,16 @@
         <module>base</module>
     </modules>
 
+    <profiles>
+        <profile>
+            <id>acme-caa-tests</id>
+            <!-- Keep the CAA fixture module out of ordinary reactor builds. -->
+            <modules>
+                <module>tests/caa-plugin</module>
+            </modules>
+        </profile>
+    </profiles>
+
     <dependencies>
 
         <dependency>
