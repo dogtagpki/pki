@@ -435,29 +435,17 @@ jobs:
               --server http://pki.example.com:8080/acme/directory \
               --non-interactive
 
-      - name: Gather artifacts from server container
+      - name: Check ACME container logs
         if: always()
         run: |
-          mkdir -p /tmp/artifacts/server/var/lib
-          docker cp server:/var/lib/tomcats /tmp/artifacts/server/var/lib
-          docker logs server > /tmp/artifacts/server/container.log
+          docker logs server 2>&1
 
-      - name: Gather artifacts from client container
+      - name: Check certbot logs
         if: always()
         run: |
-          mkdir -p /tmp/artifacts/client/var/log/letsencrypt
-          docker cp client:/var/log/letsencrypt/letsencrypt.log /tmp/artifacts/client/var/log/letsencrypt
+          docker exec client cat /var/log/letsencrypt/letsencrypt.log
 
-      - name: Upload artifacts from server container
+      - name: Check client container logs
         if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: acme-container-server
-          path: /tmp/artifacts/server
-
-      - name: Upload artifacts from client container
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: acme-container-client
-          path: /tmp/artifacts/client
+        run: |
+          docker logs client 2>&1

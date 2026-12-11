@@ -58,6 +58,32 @@ jobs:
           HOSTNAME=pki.example.com \
           tests/bin/runner-init.sh
 
+      - name: Check /etc/os-release
+        run: |
+          docker exec pki cat /etc/os-release
+
+      - name: Check /proc/cgroups
+        run: |
+          docker exec pki cat /proc/cgroups
+
+      - name: Check /proc/self/mountinfo
+        run: |
+          docker exec pki cat /proc/self/mountinfo
+
+      - name: Check Tomcat version
+        run: |
+          docker exec pki tomcat version
+
+      - name: Check /etc/tomcat
+        run: |
+          docker exec pki ls -l /etc/tomcat
+          docker exec pki cat /etc/tomcat/tomcat.conf
+
+      - name: Check /etc/tomcat/conf.d
+        run: |
+         docker exec pki ls -l /etc/tomcat/conf.d
+          docker exec pki cat /etc/tomcat/conf.d/README
+
       - name: Install dependencies
         run: docker exec pki dnf install -y 389-ds-base
 
@@ -93,25 +119,36 @@ jobs:
           docker exec pki /usr/share/pki/tests/ca/bin/ca-agent-cert-revoke.sh
           docker exec pki /usr/share/pki/tests/ca/bin/ca-agent-cert-unrevoke.sh
 
-      - name: Gather artifacts
-        if: always()
-        run: |
-          tests/bin/ds-artifacts-save.sh pki
-          tests/bin/pki-artifacts-save.sh pki
-
       - name: Remove CA
         run: docker exec pki pkidestroy -i pki-tomcat -s CA -v
 
       - name: Remove DS
         run: docker exec pki ${PKIDIR}/tests/bin/ds-remove.sh
 
-      - name: Upload artifacts
+      - name: Check DS server systemd journal
         if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: ca
-          path: |
-            /tmp/artifacts/pki
+        run: |
+          docker exec pki journalctl -x --no-pager -u dirsrv@localhost.service
+
+      - name: Check DS container logs
+        if: always()
+        run: |
+          docker logs pki
+
+      - name: Check PKI server systemd journal
+        if: always()
+        run: |
+          docker exec pki journalctl -x --no-pager -u pki-tomcatd@pki-tomcat.service
+
+      - name: Check PKI server access log
+        if: always()
+        run: |
+          docker exec pki find /var/log/pki/pki-tomcat -name "localhost_access_log.*" -exec cat {} \;
+
+      - name: Check CA debug log
+        if: always()
+        run: |
+          docker exec pki find /var/log/pki/pki-tomcat/ca -name "debug.*" -exec cat {} \;
 
   # docs/installation/ca/Installing_CA_with_ECC.md
   ca-ecc-test:
