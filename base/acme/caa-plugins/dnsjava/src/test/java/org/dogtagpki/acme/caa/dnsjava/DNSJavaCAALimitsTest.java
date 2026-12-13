@@ -154,6 +154,36 @@ public class DNSJavaCAALimitsTest {
         }
     }
 
+    /** Expired negative data must not let the terminal follow-up bypass the hop limit. */
+    @Test
+    void uncacheableNegativeAliasesRespectTheRedirectBoundary() throws Exception {
+        for (String kind : List.of("CNAME", "DNAME", "mixed")) {
+            for (int hops : new int[] { 16, 17 }) {
+                String context = kind + ", hops=" + hops;
+                try (DNSJavaCAAProviderTestFixture dns = new DNSJavaCAAProviderTestFixture(query -> {
+                    Message response = reply(query, Rcode.NXDOMAIN);
+                    if (query.getQuestion().getName().equals(name(NAME.asciiAbsoluteName()))) {
+                        for (int i = 0; i < hops; i++) {
+                            response.addRecord(alias(kind, i, i + 1), Section.ANSWER);
+                        }
+                    }
+                    response.addRecord(new SOARecord(name("h" + hops + ".test."), DClass.IN, 0,
+                            name("ns.test."), name("hostmaster.test."), 1, 60, 60, 60, 60), Section.AUTHORITY);
+                    return response;
+                }); CAADNSClient client = new DNSJavaCAAProvider().open(dns.config())) {
+                    if (hops == 17) {
+                        assertFailure(client, DNSLookupException.Reason.LIMIT_EXCEEDED);
+                        assertEquals(List.of(NAME.asciiAbsoluteName()), dns.names(), context);
+                    } else {
+                        assertEquals(CAADNSClient.LookupKind.ABSENT,
+                                client.resolveCaa(NAME, budget()).kind(), context);
+                        assertEquals(List.of(NAME.asciiAbsoluteName(), "www.h16.test."), dns.names(), context);
+                    }
+                }
+            }
+        }
+    }
+
     @Test
     void mixedAliasCyclesAcrossResponsesCannotBecomeAbsence() throws Exception {
         for (boolean dnameFirst : new boolean[] { false, true }) {

@@ -43,6 +43,7 @@ import org.xbill.DNS.Type;
 /** Tests raw TCP framing and resource ownership; provider tests cover DNS message semantics. */
 @Timeout(20)
 public class DNSJavaCAATcpClientTest {
+    /** The old reply is attempted while the new reply is held, with identical IDs and questions. */
     @Test
     void lateReplyCannotReachTheNextQueryWithTheSameIdAndQuestion() throws Exception {
         AtomicInteger requests = new AtomicInteger();

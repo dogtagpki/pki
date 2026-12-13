@@ -23,7 +23,32 @@ Cancellation ends the caller's wait. Its slot stays held until exchange
 completion. Each worker checks an absolute deadline during connect, write
 and read operations and closes the connection before completing its future.
 
-dnsjava supplies message serialization, parsing and alias discovery.
+dnsjava supplies message serialization, parsing, response correlation,
+normalization, alias discovery, loop detection and redirect accounting. The
+adapter checks the recursive-resolver contract and answer conflicts, and
+prepares responses for strict normalization. The policy engine receives a CAA
+RRset, established absence or a typed failure.
+
+Each LookupSession has a private cache so dnsjava can follow aliases using
+terminal negative data already supplied in the same response. The cache is
+not shared with another resolveCaa() call. Aliases remain visible to dnsjava;
+the adapter does not maintain a second alias history or short-circuit discovery.
+Strict normalization still rejects unrelated CNAME owners, and LookupSession
+rejects a chain that revisits an earlier alias owner, including a changed target.
+If the terminal negative data has a zero TTL, or expires before dnsjava uses
+it, dnsjava can send another query for the alias target. That query uses the
+same attempt budget and deadline, and its response contributes to aggregate
+assurance and observations. A failed follow-up blocks issuance even when the
+previous response contained complete negative data. This is the availability
+trade-off for relying on dnsjava's alias processing.
+
+For NXDOMAIN alias replies, the adapter checks terminal SOA coverage before
+LookupSession examines loops and redirect limits. Missing or unrelated terminal
+SOA yields `INCOMPLETE_ANSWER`, including for cyclic or overlong chains. The
+response is rejected before another query is sent, and its observations are
+retained. Because this failure is not `LIMIT_EXCEEDED`, it does not produce
+the validator's limit-exhaustion summary.
+
 Its public TCP hook connects to Dogtag's dispatch checks, bounded TCP
 workers and length-prefixed byte exchange. Each lookup pairs its own
 cancellation with its dispatch, so finishing a timed-out lookup never

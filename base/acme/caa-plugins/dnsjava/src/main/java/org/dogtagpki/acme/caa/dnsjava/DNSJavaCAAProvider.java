@@ -37,6 +37,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.xbill.DNS.Address;
 import org.xbill.DNS.CNAMERecord;
+import org.xbill.DNS.Cache;
 import org.xbill.DNS.DClass;
 import org.xbill.DNS.DNAMERecord;
 import org.xbill.DNS.EDNSOption;
@@ -122,7 +123,7 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
     private static final Set<String> CONFIGURATION_KEYS = Set.of("server", "port", "maxPendingQueries");
     // Local processing ceiling after dnsjava parses the response, not a DNS wire limit.
     private static final int MAX_RESPONSE_RECORDS = 1024;
-    // Follow dnsjava's initial redirect allowance; count normalized aliases below.
+    // Keep the initial dnsjava redirect allowance explicit for boundary tests.
     private static final int MAX_REDIRECTS = LookupSession.DEFAULT_MAX_ITERATIONS;
     // Bound retained EDE text independently of its numeric failure classification.
     private static final int MAX_DIAGNOSTIC_LENGTH = 1024;
@@ -260,9 +261,14 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
             LookupSession session = LookupSession.builder()
                     .resolver(resolver)
                     .executor(lookupExecutor)
-                    // dnsjava checks its counter before terminal data as well as
-                    // redirects. Our normalized-alias counter enforces the cap;
-                    // allow dnsjava to consume terminal data after the last hop.
+                    // A private cache lets LookupSession consume terminal negative
+                    // data from an alias reply without querying it again. Zero-TTL
+                    // data is not cached and may require a follow-up query.
+                    // dnsjava's entry cap and our response, redirect and attempt
+                    // limits bound the data retained by this lookup's cache.
+                    .cache(new Cache(DClass.IN))
+                    // dnsjava checks before terminal records and alias follow-ups,
+                    // so an allowance of 17 permits at most 16 alias hops.
                     .maxRedirects(MAX_REDIRECTS + 1)
                     .clearSearchPath()
                     .build();
@@ -274,12 +280,15 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                 LookupResult result = awaitResult(candidate, budget, future, evidence);
                 if (logger.isDebugEnabled()) {
                     logger.debug("CAA DNS lookup complete: candidate={} kind={} assurance={} records={} "
-                                    + "observations={} queriesReserved={} redirects={} elapsedMs={}",
+                                    + "observations={} queriesReserved={} elapsedMs={}",
                             candidate.asciiAbsoluteName(), result.kind(), result.assurance(),
                             result.records().size(), result.observations().size(),
-                            resolver.reservedQueries, resolver.redirects, elapsedMillis(started));
+                            resolver.reservedQueries, elapsedMillis(started));
                 }
-                // Conversion and diagnostic logging can outlive the last wait check.
+                // Publication must respect shutdown, interruption and the shared
+                // attempt deadline. A timely DNS response does not extend the
+                // allowance used by policy evaluation and issuance submission.
+                // Conversion and logging can outlive the last wait check.
                 if (closed) {
                     throw failure(DNSLookupException.Reason.CANCELLED, "DNS client is closed", evidence);
                 }
@@ -323,9 +332,9 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
             ResponseObservation last = observations.isEmpty()
                     ? null : observations.get(observations.size() - 1);
             logger.debug("CAA DNS lookup failed: reason={} elapsedMs={} queriesReserved={} "
-                            + "redirects={} observations={} resolver={} rcode={} authenticated={} ede={}",
+                            + "observations={} resolver={} rcode={} authenticated={} ede={}",
                     failure.failure().reason(), elapsedMillis(started), resolver.reservedQueries,
-                    resolver.redirects, observations.size(), server,
+                    observations.size(), server,
                     last == null ? -1 : last.rcode(),
                     last != null && last.authenticatedData(),
                     last == null ? -1 : last.diagnostic().map(error -> error.code()).orElse(-1));
@@ -446,7 +455,7 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
 
         /**
          * Applies the shared budget to each TCP exchange in one lookup.
-         * This resolver's alias state and response waits belong to one caller;
+         * This resolver's response waits belong to one caller;
          * transport slots belong to the enclosing client and outlive cancellation.
          * Its I/O factory checks dispatch after SimpleResolver has serialized the
          * query. Each TCP exchange owns its connection until completion. Its own
@@ -464,10 +473,6 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
             // Tracks only this lookup's timed response futures. Cancelling
             // these waits leaves transport permits held until TCP completes.
             private final Set<Future<?>> lookupPending = ConcurrentHashMap.newKeySet();
-            // dnsjava tracks aliases it follows, but the NXDOMAIN shortcut hides
-            // the final response from that history. Keep lookup-wide accounting.
-            private final Map<Name, Name> aliases = new HashMap<>();
-            private int redirects;
             private int reservedQueries;
             // Publish caller cancellation to asynchronous response processing.
             private volatile boolean cancelled;
@@ -765,27 +770,16 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
             }
 
             /**
-             * Rejects response shapes that dnsjava would otherwise normalize or
-             * treat as a completed lookup. Correlation is already checked by
-             * SimpleResolver before this method runs.
-             * Strict normalization must see the answers before the NXDOMAIN
-             * workaround removes them; observations retain the response metadata.
+             * Check the recursive-resolver contract before accepting its data.
+             * SimpleResolver already correlates the message ID and question name,
+             * type and class; those checks belong to dnsjava.
              */
-            private Message validateResponse(Message query, Message response) throws DNSLookupException {
+            private int validateResponseHeader(Message response) throws DNSLookupException {
                 if (!response.getHeader().getFlag(Flags.QR)
                         || response.getHeader().getOpcode() != Opcode.QUERY
                         || response.getHeader().getCount(Section.QUESTION) != 1) {
                     throw failure(DNSLookupException.Reason.MALFORMED_RESPONSE,
                             "Mismatched DNS response", evidence);
-                }
-
-                Record responseQuestion = response.getQuestion();
-                Record queryQuestion = query.getQuestion();
-                if (!responseQuestion.getName().equals(queryQuestion.getName())
-                        || responseQuestion.getType() != queryQuestion.getType()
-                        || responseQuestion.getDClass() != queryQuestion.getDClass()) {
-                    throw failure(DNSLookupException.Reason.MALFORMED_RESPONSE,
-                            "Mismatched DNS question", evidence);
                 }
 
                 if (response.getHeader().getFlag(Flags.TC)) {
@@ -808,20 +802,25 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                     throw rcodeFailure(response);
                 }
 
+                return rcode;
+            }
+
+            /**
+             * Reject conflicting answer data before normalization can discard it.
+             * Answer classes were checked before DNAME filtering. Retain CAA owners
+             * so normalization's synthesized CNAMEs can be checked against them.
+             */
+            private Set<Name> validateAnswerSection(Message query, Message response) throws DNSLookupException {
+                int rcode = response.getRcode();
                 List<Record> answers = response.getSection(Section.ANSWER);
                 Set<Name> caaOwners = new HashSet<>();
-                Map<Name, Name> cnameTargets = new HashMap<>();
+                Set<Name> cnameOwners = new HashSet<>();
                 boolean hasDname = false;
                 for (Record record : answers) {
-                    if (record.getDClass() != DClass.IN) {
-                        throw failure(DNSLookupException.Reason.MALFORMED_RESPONSE,
-                                "DNS answer uses a non-IN class", evidence);
-                    }
                     if (record.getType() == Type.CAA) {
                         caaOwners.add(record.getName());
                     } else if (record.getType() == Type.CNAME) {
-                        CNAMERecord cname = (CNAMERecord) record;
-                        if (cnameTargets.put(cname.getName(), cname.getTarget()) != null) {
+                        if (!cnameOwners.add(record.getName())) {
                             throw failure(DNSLookupException.Reason.MALFORMED_RESPONSE,
                                     "DNS response has duplicate CNAME owners", evidence);
                         }
@@ -834,11 +833,40 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                             "NXDOMAIN response contains CAA records", evidence);
                 }
                 for (Name owner : caaOwners) {
-                    if (cnameTargets.containsKey(owner)) {
+                    if (cnameOwners.contains(owner)) {
                         throw failure(DNSLookupException.Reason.MALFORMED_RESPONSE,
                                 "DNS response has CAA and CNAME at the same owner", evidence);
                     }
                 }
+
+                // dnsjava groups the whole answer section into RRsets, re-scanning
+                // it for every new owner, before it rejects irrelevant records. For
+                // direct replies, reject unrelated CAA answers first so a
+                // record-heavy reply cannot pay for that grouping. Alias relevance
+                // stays with dnsjava to avoid duplicating CNAME/DNAME discovery.
+                // MAX_RESPONSE_RECORDS bounds the records it groups in that case.
+                Name questionName = query.getQuestion().getName();
+                if (cnameOwners.isEmpty() && !hasDname) {
+                    for (Name owner : caaOwners) {
+                        if (!owner.equals(questionName)) {
+                            throw failure(DNSLookupException.Reason.MALFORMED_RESPONSE,
+                                    "DNS response has an unrelated CAA answer", evidence);
+                        }
+                    }
+                }
+
+                return caaOwners;
+            }
+
+            /**
+             * Validate the header and answer relationships, then prepare negative
+             * responses for LookupSession. dnsjava owns strict normalization and
+             * alias discovery, including loop detection and redirect accounting.
+             */
+            private Message validateResponse(Message query, Message response) throws DNSLookupException {
+                int rcode = validateResponseHeader(response);
+                Set<Name> caaOwners = validateAnswerSection(query, response);
+                List<Record> answers = response.getSection(Section.ANSWER);
                 Name questionName = query.getQuestion().getName();
                 boolean hasNameServers = false;
                 boolean hasNegativeSoa = false;
@@ -864,11 +892,9 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                             "Negative SOA does not cover the queried name", evidence);
                 }
 
-                // dnsjava rejects authority NS records in some complete negative
-                // replies, and follows CNAMEs in NXDOMAIN replies even when the
-                // terminal negative data is already complete. Remove only the
-                // redundant records after validating the response shape, so
-                // LookupSession still reports the same negative result.
+                // Strict normalization rejects authority NS records in some
+                // complete negative replies. Remove those redundant records only
+                // after validating the response shape; preserve the aliases.
                 boolean completeNegative = (rcode == Rcode.NXDOMAIN && hasSoa)
                         || (rcode == Rcode.NOERROR && answers.isEmpty() && hasNegativeSoa);
 
@@ -879,26 +905,11 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                     removeAuthorityNs(lookupResponse);
                 }
 
-                // dnsjava groups the whole answer section into RRsets, re-scanning
-                // it for every new owner, before it rejects irrelevant records. For
-                // direct replies, reject unrelated CAA answers first so a
-                // record-heavy reply cannot pay for that grouping. Alias relevance
-                // stays with dnsjava to avoid duplicating CNAME/DNAME discovery.
-                // MAX_RESPONSE_RECORDS bounds the records it groups in that case.
-                if (cnameTargets.isEmpty() && !hasDname) {
-                    for (Name owner : caaOwners) {
-                        if (!owner.equals(questionName)) {
-                            throw failure(DNSLookupException.Reason.MALFORMED_RESPONSE,
-                                    "DNS response has an unrelated CAA answer", evidence);
-                        }
-                    }
-                }
-
-                // Account for the aliases dnsjava will actually follow, including
-                // CNAMEs it synthesizes from DNAMEs. Counting only wire CNAMEs
-                // would miss mixed-chain loops and redirect overflow.
+                // Keep aliases visible to LookupSession so it owns loop detection
+                // and redirect accounting. Inspect its normalized CNAMEs only for
+                // CAA conflicts and the provenance of a terminal NXDOMAIN SOA.
                 lookupResponse = normalizeResponse(query, lookupResponse);
-                cnameTargets.clear();
+                Name terminal = null;
                 for (Record record : lookupResponse.getSection(Section.ANSWER)) {
                     if (record instanceof CNAMERecord cname) {
                         // Normalization can synthesize a CNAME from an ancestor DNAME.
@@ -906,31 +917,18 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                             throw failure(DNSLookupException.Reason.MALFORMED_RESPONSE,
                                     "DNS response has CAA and CNAME at the same owner", evidence);
                         }
-                        cnameTargets.put(cname.getName(), cname.getTarget());
+                        // Strict normalization retains chain order, so the last
+                        // CNAME target is the endpoint used for the SOA check.
+                        terminal = cname.getTarget();
+                        logger.debug("CAA DNS alias: owner={} target={}", cname.getName(), terminal);
                     }
                 }
-                recordAliases(cnameTargets);
-
-                if (rcode == Rcode.NXDOMAIN && !cnameTargets.isEmpty()) {
-                    logger.debug("CAA DNS NXDOMAIN alias shortcut: name={} aliases={} redirects={}",
-                            questionName, cnameTargets.size(), redirects);
-                    Name terminal = validateAliasChain(questionName, cnameTargets);
-                    if (!hasCoveringSoa(terminal, response)) {
-                        throw failure(DNSLookupException.Reason.INCOMPLETE_ANSWER,
-                                "NXDOMAIN alias has no terminal SOA", evidence);
-                    }
-                    lookupResponse = lookupResponse.clone();
-                    lookupResponse.removeAllRecords(Section.ANSWER);
-                    removeAuthorityNs(lookupResponse);
-                } else if (rcode == Rcode.NOERROR && !cnameTargets.isEmpty() && caaOwners.isEmpty()) {
-                    Name terminal = validateAliasChain(questionName, cnameTargets);
-                    if (hasCoveringSoa(terminal, response)) {
-                        logger.debug("CAA DNS NOERROR NODATA alias shortcut: name={} aliases={} redirects={}",
-                                questionName, cnameTargets.size(), redirects);
-                        lookupResponse = lookupResponse.clone();
-                        lookupResponse.removeAllRecords(Section.ANSWER);
-                        removeAuthorityNs(lookupResponse);
-                    }
+                // Reject incomplete negatives before dnsjava follows the chain.
+                // Missing SOA takes precedence over loop and redirect-limit errors,
+                // rather than duplicating dnsjava's alias checks here.
+                if (terminal != null && rcode == Rcode.NXDOMAIN && !hasCoveringSoa(terminal, response)) {
+                    throw failure(DNSLookupException.Reason.INCOMPLETE_ANSWER,
+                            "NXDOMAIN alias has no terminal SOA", evidence);
                 }
 
                 if (rcode == Rcode.NOERROR && answers.isEmpty()
@@ -942,58 +940,8 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
             }
 
             /**
-             * Track normalized CNAMEs across responses because the NXDOMAIN shortcut
-             * hides the final answer from dnsjava's redirect history.
-             * This state belongs to one resolver, never to other caller lookups.
-             */
-            private synchronized void recordAliases(Map<Name, Name> cnameTargets)
-                    throws DNSLookupException {
-                for (Map.Entry<Name, Name> entry : cnameTargets.entrySet()) {
-                    Name owner = entry.getKey();
-                    Name target = entry.getValue();
-                    Name previous = aliases.putIfAbsent(owner, target);
-                    if (previous != null) {
-                        if (!previous.equals(target)) {
-                            throw failure(DNSLookupException.Reason.MALFORMED_RESPONSE,
-                                    "DNS response changes a CNAME target", evidence);
-                        }
-                        continue;
-                    }
-                    if (++redirects > MAX_REDIRECTS) {
-                        logger.debug("CAA DNS resource limit: resource=REDIRECTS actual={} limit={}",
-                                redirects, MAX_REDIRECTS);
-                        throw failure(DNSLookupException.Reason.LIMIT_EXCEEDED,
-                                "DNS redirect limit exceeded", evidence);
-                    }
-                    logger.debug("CAA DNS alias edge: owner={} target={} redirects={}",
-                            owner, target, redirects);
-                }
-                detectAliasLoop();
-            }
-
-            /** A final negative reply can point back to an alias from an earlier response. */
-            private void detectAliasLoop() throws DNSLookupException {
-                Set<Name> complete = new HashSet<>();
-                for (Name start : aliases.keySet()) {
-                    Set<Name> path = new HashSet<>();
-                    Name current = start;
-                    while (current != null) {
-                        if (!path.add(current)) {
-                            throw failure(DNSLookupException.Reason.ALIAS_LOOP, "DNS alias loop", evidence);
-                        }
-                        if (complete.contains(current)) {
-                            break;
-                        }
-                        current = aliases.get(current);
-                    }
-                    complete.addAll(path);
-                }
-            }
-
-            /**
-             * Reject irrelevant records and retain dnsjava's synthesized CNAMEs
-             * for lookup-wide alias accounting. LookupSession can normalize the
-             * returned message again without repeating alias synthesis.
+             * Reject irrelevant records rather than let LookupSession discard them.
+             * Retain synthesized CNAMEs for conflict and terminal-SOA checks.
              */
             private Message normalizeResponse(Message query, Message response) throws DNSLookupException {
                 try {
@@ -1007,28 +955,6 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
                     throw failure(DNSLookupException.Reason.MALFORMED_RESPONSE,
                             "Unable to normalize DNS response", evidence, e);
                 }
-            }
-
-            /**
-             * Validate the normalized alias chain before hiding a final negative
-             * answer from LookupSession. The terminal target can be in a different
-             * zone from the original question.
-             */
-            private Name validateAliasChain(Name questionName, Map<Name, Name> cnameTargets)
-                    throws DNSLookupException {
-                Name current = questionName;
-                Set<Name> visited = new HashSet<>();
-                while (cnameTargets.containsKey(current)) {
-                    if (!visited.add(current)) {
-                        throw failure(DNSLookupException.Reason.ALIAS_LOOP, "DNS alias loop", evidence);
-                    }
-                    current = cnameTargets.get(current);
-                }
-                if (!visited.equals(cnameTargets.keySet())) {
-                    throw failure(DNSLookupException.Reason.MALFORMED_RESPONSE,
-                            "DNS response has an unrelated CNAME owner", evidence);
-                }
-                return current;
             }
 
             private boolean hasCoveringSoa(Name name, Message response) {
@@ -1181,6 +1107,7 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
             return failure(DNSLookupException.Reason.ALIAS_LOOP, "DNS alias loop", evidence, cause);
         }
         if (cause instanceof RedirectOverflowException) {
+            logger.debug("CAA DNS resource limit: resource=REDIRECTS limit={}", MAX_REDIRECTS);
             return failure(DNSLookupException.Reason.LIMIT_EXCEEDED, "DNS redirect limit exceeded", evidence, cause);
         }
         if (cause instanceof ServerFailedException serverFailure) {

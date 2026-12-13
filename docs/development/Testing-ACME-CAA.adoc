@@ -232,8 +232,15 @@ explicitly overrides bundled and system discovery. This setting remains in
 discovery, reconfigure with `cmake -U DNSJAVA_JAR -S . -B BUILD_DIR`, using
 the existing build directory and its normal configuration options. Use a
 fresh build directory when changing between bundled and system modes.
-System mode links to the external JAR; keep that file installed for as long
-as the adapter uses it. Enabled RPM builds use private bundling instead.
+Override classification uses a literal `${CMAKE_SOURCE_DIR}/` prefix,
+not the JAR's canonical location. To bundle an in-checkout override, use
+the exact absolute checkout prefix recorded by CMake. Avoid alternate
+directory spellings such as a checkout symlink alias, `..` components or
+repeated separators. Bundled mode installs a private copy. An override
+that does not match the prefix selects system mode, which installs a
+symbolic link in the ACME webapp rather than copying the JAR. Keep that
+JAR at its configured path on the runtime host for as long as the adapter
+uses it. Enabled RPM builds use private bundling instead.
 
 === Build ===
 
