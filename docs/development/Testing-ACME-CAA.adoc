@@ -59,6 +59,137 @@ On an IPv6-capable host, add
 exercise IPv6 loopback. The adapter fixture uses
 `InetAddress.getLoopbackAddress()`, which selects `::1` in this mode.
 
+== Continuous Integration ==
+
+The link:../../.github/workflows/caa-tests.yml[CAA Tests workflow] runs on
+pushes and pull requests. It uses the Fedora PKI builder's
+`pki-builder-source` stage and native JSS libraries, without building RPMs.
+Normal builds keep the adapter disabled; only the test container enables
+`acme-dnsjava` and `acme-caa-tests`, using public dnsjava 3.7.1 by default.
+The workflow requires no downstream artifact credentials and publishes no
+packages. Its status check must be configured in repository rules if it is
+to be required for merging.
+
+The workflow separates container startup, dependency installation, Maven
+preparation and test execution into named steps:
+
+* link:../../tests/caa-plugin/prepare-ci.sh[prepare-ci.sh] imports the installed
+  JSS JARs and POMs into the local Maven cache. This keeps Java/native JSS
+  versions matched and supplies the RPM's Tomcat 10.1 artifact.
+  Repeated runs refresh those local entries without changing source POMs
+  or system configuration.
+* link:../../tests/caa-plugin/run-ci.sh[run-ci.sh] runs the Python migration
+  and report-checker tests, followed by the required Java unit,
+  operational and private DNSSEC suites. BIND, its signing utilities and
+  Unbound are required for the DNSSEC suite. No installed CA, ACME service
+  or LDAP server is needed. The fixture uses ephemeral loopback ports and
+  a private trust anchor without changing host DNS or trust configuration.
+
+Report preparation removes the required unit and operational results before
+their combined Maven run, and the DNSSEC results before its separate run.
+Verification rejects missing, incomplete, failed or skipped required suites.
+A failed command stops the runner; capturing its output with `tee` does not
+hide the failure. Optional calibration profiles are not required CI suites.
+
+=== Reproduce the Workflow Locally ===
+
+Run from the repository root on a host with Docker and network access to
+the public image, Fedora and Maven repositories. These commands use Fedora 44
+as an example; GitHub uses the normal branch defaults and repository overrides
+selected by `tests/bin/test-init.sh`.
+
+....
+docker build --target pki-builder-source \
+    --build-arg BASE_IMAGE=registry.fedoraproject.org/fedora:44 \
+    --build-arg COPR_REPO=@pki/master \
+    -t pki-caa-builder .
+docker run -d --name caa-tests --workdir /root/pki \
+    pki-caa-builder sleep infinity
+docker exec caa-tests dnf install -y maven bind bind-utils unbound
+docker exec caa-tests bash tests/caa-plugin/prepare-ci.sh
+docker exec caa-tests bash tests/caa-plugin/run-ci.sh
+....
+
+Copy the reports before removing the container, including after a failed test:
+
+....
+docker cp caa-tests:/root/pki/tests/caa-plugin/target/ci-reports ./caa-reports
+docker rm -f caa-tests
+....
+
+Reports exist once the runner starts. A dependency-installation or preparation
+failure may occur before that directory is created; inspect the corresponding
+step output. Removing the container discards its Maven cache and fixture data.
+
+In an already prepared development container, run:
+
+....
+bash tests/caa-plugin/run-ci.sh
+....
+
+Both scripts accept additional Maven arguments. Add `-o` only after all
+required artifacts and plugins are cached. `DNSJAVA_VERSION` overrides the
+runner's default dependency version. That artifact and its dependencies must
+be available through Maven; this does not select a supplied RPM bundle.
+
+=== Results and Failure Diagnosis ===
+
+The runner retains output under `tests/caa-plugin/target/ci-reports`, including
+on failure. The workflow uploads this directory as the `caa-reports` artifact
+and retains it for 14 days:
+
+* `upgrade-helpers.log` and `report-checker.log` contain the Python unit-test
+  results.
+* `unit-operational.log` and `dnssec.log` contain Maven output for each phase.
+* Module subdirectories contain Surefire XML and text reports with individual
+  test failures and stack traces.
+
+If Maven preparation cannot resolve JSS, confirm that the container uses the
+builder stage and has its matching JSS RPMs installed. Do not substitute an
+unrelated JAR just to satisfy dependency resolution.
+
+If a required report is missing or has the wrong count, inspect its Maven
+selection and Surefire report. A successful Maven exit alone does not prove
+that the required tests ran. For DNSSEC failures, check that `named`,
+`dnssec-keygen`, `dnssec-signzone`, `dnssec-dsfromkey` and `unbound` are installed;
+the CI runner enables the DNSSEC suite explicitly, so skipped tests fail its
+report check.
+
+Security-sensitive: collection includes only phase logs and regular Surefire
+XML/text files. Generated DNSSEC private keys are excluded. Do not upload
+entire fixture directories to diagnose failures. GitHub step logs remain
+available when failure occurs before report collection can start.
+
+=== Maintaining the CI Selection ===
+
+When adding or removing required Java tests, update `EXPECTED_TESTS` in
+`tests/caa-plugin/check-reports.py`. Add renamed or new required suites to
+`SUITES` and keep the runner's Maven selection and manual commands above in
+sync. The Python checker tests exercise report completeness and stale-result
+rejection; rerun them when changing the checker. Preserve the report-file
+allowlist when extending artifact collection.
+
+This workflow validates the upstream implementation and private resolver
+fixture. It does not qualify downstream approved artifacts, installed RPM
+upgrades, installed ACME enrollment, production resolver capacity or FIPS
+operation. Installed-system qualification belongs in the external system-test
+suite.
+
+== Policy Limit Calibration ==
+
+`CAASanBudgetTest` measures query counts for deterministic SAN shapes. With
+128 names, the separate-parent model with a shared TLD requires 257 queries;
+the deeper 3N + 1 model requires 385. The default allowance of 512 leaves room
+for alias queries beyond those modeled parent walks. These counts do not measure resolver latency or
+establish production throughput.
+
+The two-second per-query timeout allows time for upstream resolution and
+DNSSEC validation. The ten-second shared deadline allows multiple lookups and
+issuer preparation without extending submission approval after expiry.
+Every query is capped by the remaining attempt time. Timeouts and concurrency
+must be evaluated against deployed resolver behavior and workload; a query
+count within the allowance does not guarantee completion before the deadline.
+
 == Adapter Limits and Capacity Measurements ==
 
 `DNSJavaCAALimitsTest` establishes the supported boundary behavior:

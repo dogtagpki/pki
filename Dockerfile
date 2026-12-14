@@ -59,9 +59,7 @@ RUN dnf install -y rpm-build \
     && rm -rf /var/cache/dnf
 
 ################################################################################
-FROM pki-builder-deps AS pki-builder
-
-ARG BUILD_OPTS
+FROM pki-builder-deps AS pki-builder-source
 
 # Import JSS packages
 COPY --from=quay.io/dogtagpki/jss-dist:5.9 /root/RPMS /tmp/RPMS/
@@ -77,6 +75,12 @@ RUN dnf install -y /tmp/RPMS/* \
 
 # Import PKI sources
 COPY . /root/pki/
+
+# Tests can use this prepared source tree without building RPMs.
+################################################################################
+FROM pki-builder-source AS pki-builder
+
+ARG BUILD_OPTS
 
 # Build PKI packages
 RUN ./build.sh  --work-dir=build $BUILD_OPTS rpm
