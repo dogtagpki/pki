@@ -32,4 +32,14 @@
         <module>console</module>
     </modules>
 
+    <profiles>
+        <!-- The DNS library is needed only when the adapter is explicitly selected. -->
+        <profile>
+            <id>acme-dnsjava</id>
+            <modules>
+                <module>acme/caa-plugins/dnsjava</module>
+            </modules>
+        </profile>
+    </profiles>
+
 </project>
