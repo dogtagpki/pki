@@ -78,6 +78,7 @@ public class ACMENewOrderServlet extends ACMEServlet {
         logger.info("Payload: " + payload);
 
         ACMEOrder orderRequest = ACMEOrder.fromJSON(payload);
+        engine.validateCAAIdentifiers(orderRequest.getIdentifiers());
         ArrayList<String> authzIDs = new ArrayList<>();
 
         // generate 128-bit token for authorization challenges

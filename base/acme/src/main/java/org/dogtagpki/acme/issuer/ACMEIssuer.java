@@ -79,6 +79,31 @@ public class ACMEIssuer {
         return getCertificateID(cert);
     }
 
+    /**
+     * Rejects configurations that cannot honor guarded issuance before accepting
+     * orders. Called only when CAA is enabled; custom issuers may add checks.
+     */
+    public void validateSubmissionSupport() throws Exception {
+    }
+
+    /** Last local check before an issuer sends a request capable of triggering signing. */
+    @FunctionalInterface
+    public interface SubmissionCheck {
+        /** A thrown exception must prevent submission and propagate unchanged to the caller. */
+        void check() throws Exception;
+    }
+
+    /**
+     * Checks before entering the legacy issuer method. Issuers with blocking
+     * preparation must override this method and check again immediately before
+     * each operation capable of triggering signing. Guard failures, including
+     * CAA gate closure, must propagate without proceeding to that operation.
+     */
+    public String issueCertificate(PKCS10 pkcs10, SubmissionCheck submission) throws Exception {
+        submission.check();
+        return issueCertificate(pkcs10);
+    }
+
     public String getCertificateChain(String certID) throws Exception {
         throw new NotImplementedException("ACMEIssuer.getCertificateChain() must be overridden by specific implementation");
     }

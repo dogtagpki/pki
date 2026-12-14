@@ -12,7 +12,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
@@ -379,31 +378,35 @@ public final class DefaultCAAValidator implements CAAValidator {
             }
         }
 
-        for (Map.Entry<String, String> parameter : parameters.entrySet()) {
-            if (!Set.of("accounturi", "validationmethods").contains(parameter.getKey())) {
+        for (String key : parameters.keySet()) {
+            if (!key.equals("accounturi") && !key.equals("validationmethods")) {
                 return Reason.UNSUPPORTED_PARAMETERS;
             }
-            if (context == null) {
+        }
+        if (!parameters.isEmpty() && context == null) {
+            return Reason.MISSING_BINDING_CONTEXT;
+        }
+
+        // Check account before method so diagnostic reasons do not depend on
+        // map iteration or the parameter order in the record. Both must match.
+        String account = parameters.get("accounturi");
+        if (account != null) {
+            if (context.accountUri().isEmpty()) {
                 return Reason.MISSING_BINDING_CONTEXT;
             }
-            if (parameter.getKey().equals("accounturi")) {
-                // RFC 8657 Section 3 requires the URI to identify the requesting account.
-                // This implementation uses exact string comparison without normalization.
-                if (context.accountUri().isEmpty()) {
-                    return Reason.MISSING_BINDING_CONTEXT;
-                }
-                if (!context.accountUri().get().toString().equals(parameter.getValue())) {
-                    return Reason.ACCOUNT_NOT_AUTHORIZED;
-                }
-            } else {
-                if (context.validationMethod().isEmpty()) {
-                    return Reason.MISSING_BINDING_CONTEXT;
-                }
-                // RFC 8657 Section 4: require the method used for this name.
-                String methods = parameter.getValue();
-                if (!matchesValidationMethod(methods, context.validationMethod().get())) {
-                    return Reason.VALIDATION_METHOD_NOT_AUTHORIZED;
-                }
+            // RFC 8657 Section 3: compare the trusted account URI exactly.
+            if (!context.accountUri().get().toString().equals(account)) {
+                return Reason.ACCOUNT_NOT_AUTHORIZED;
+            }
+        }
+        String methods = parameters.get("validationmethods");
+        if (methods != null) {
+            if (context.validationMethod().isEmpty()) {
+                return Reason.MISSING_BINDING_CONTEXT;
+            }
+            // RFC 8657 Section 4: require the method used for this name.
+            if (!matchesValidationMethod(methods, context.validationMethod().get())) {
+                return Reason.VALIDATION_METHOD_NOT_AUTHORIZED;
             }
         }
 
@@ -478,7 +481,7 @@ public final class DefaultCAAValidator implements CAAValidator {
      * - A new validation attempt gets a new budget. This mutable instance is
      *   used sequentially within its attempt, not shared between concurrent calls.
      * - Limits come from CAAPolicy.limits(), using defaults or host-configured
-     *   overrides. Provisional defaults are 5 seconds total, 1 second per query,
+     *   overrides. Provisional defaults are 10 seconds total, 2 seconds per query,
      *   and 512 query reservations across the entire attempt.
      * - The validator's semaphore separately limits concurrent attempts.
      *
@@ -494,7 +497,7 @@ public final class DefaultCAAValidator implements CAAValidator {
      *   deadline or interruption check.
      * - Adapters must cap each query timeout at the smaller of queryTimeout()
      *   and remaining(). For example, 300 ms left permits at most a 300 ms query,
-     *   even though the per-query cap is 1 second.
+     *   even though the per-query cap is 2 seconds.
      * - Exhausted allowances, elapsed time and interruption produce typed
      *   failures that prevent approval. The budget does not itself interrupt
      *   blocked I/O; adapters must enforce transport timeouts and cancellation.

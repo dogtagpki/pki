@@ -9,6 +9,7 @@ import java.io.File;
 import java.io.FileReader;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.lang.reflect.Method;
 import java.math.BigInteger;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
@@ -130,41 +131,46 @@ public class PKIIssuer extends ACMEIssuer {
     @Override
     public String issueCertificate(PKCS10 pkcs10) throws Exception {
 
+        // Legacy callers do not supply an additional submission check.
+        return issuePKICertificate(pkcs10, () -> {});
+    }
+
+    /**
+     * Retains the caller's check through preparation to enrollment and approval.
+     * Subclasses replacing legacy issuance must implement this entry point too,
+     * so inherited guarded issuance cannot bypass their custom issuance policy.
+     */
+    @Override
+    public String issueCertificate(PKCS10 pkcs10, SubmissionCheck submission) throws Exception {
+        checkSubmissionSupport();
+        return issuePKICertificate(pkcs10, submission);
+    }
+
+    /** Accept explicit guarded overrides, but reject legacy-only subclasses at startup. */
+    @Override
+    public void validateSubmissionSupport() throws Exception {
+        checkSubmissionSupport();
+    }
+
+    /** Use the same compatibility rule at startup and when guarded issuance is invoked. */
+    private void checkSubmissionSupport() throws Exception {
+        Method guarded = getClass().getMethod("issueCertificate", PKCS10.class, SubmissionCheck.class);
+        Method legacy = getClass().getMethod("issueCertificate", PKCS10.class);
+        Class<?> guardedOwner = guarded.getDeclaringClass();
+        Class<?> legacyOwner = legacy.getDeclaringClass();
+        // A later legacy override needs its own guarded entry point too.
+        if (legacyOwner != guardedOwner && guardedOwner.isAssignableFrom(legacyOwner)) {
+            throw new UnsupportedOperationException("Custom PKI issuer must implement guarded issuance");
+        }
+    }
+
+    /** Enrolls through Dogtag with a caller-supplied pre-submission check. */
+    protected String issuePKICertificate(PKCS10 pkcs10, SubmissionCheck submission) throws Exception {
         logger.info("Issuing certificate");
 
         try (PKIClient pkiClient = new PKIClient(clientConfig)) {
 
-            CAClient caClient = new CAClient(pkiClient);
-            AccountClient accountClient = new AccountClient(caClient);
-
-            // Here the agent credentials are stored in the ClientConfig and will
-            // be sent to the CA automatically if any of the methods being called
-            // requires REST authentication. However, the methods being called
-            // depend on the cert profile being used.
-            //
-            // If the profile has an authenticator, the request can be completed
-            // with the following methods:
-            // - CACertClient.getEnrollmentTemplate()
-            // - CACertClient.enrollRequest()
-            //
-            // The above methods do not require REST authentication, but the
-            // profile still requires authentication, so the credentials must be
-            // provided either through the request itself (i.e. using profile
-            // authentication) or by calling CAClient.login() (i.e. using REST
-            // authentication).
-            //
-            // If the profile does not have an authenticator, the request must
-            // be reviewed and approved with the following additional methods:
-            // - CACertClient.reviewRequest()
-            // - CACertClient.approveRequest()
-            //
-            // The above methods do require REST authentication so in this case
-            // it's not actually necessary to call CAClient.login(). However, to
-            // support both types of profiles the CAClient.login() needs to be
-            // called explicitly.
-            accountClient.login();
-
-            CACertClient certClient = new CACertClient(caClient);
+            CACertClient certClient = createCertClient(pkiClient);
             CertEnrollmentRequest certEnrollmentRequest = certClient.getEnrollmentTemplate(profile);
 
             for (ProfileInput input : certEnrollmentRequest.getInputs()) {
@@ -182,39 +188,101 @@ public class PKIIssuer extends ACMEIssuer {
 
             logger.info("Request:\n" + certEnrollmentRequest);
 
-            CertRequestInfos infos = certClient.enrollRequest(
-			    certEnrollmentRequest, authorityID, authorityDN);
-
-            logger.info("Responses:");
-            CertRequestInfo info = infos.getEntries().iterator().next();
-
-            RequestId requestId = info.getRequestID();
-
-            logger.info("- Request ID: " + requestId.toHexString());
-            logger.info("  Type: " + info.getRequestType());
-            logger.info("  Request Status: " + info.getRequestStatus());
-            logger.info("  Operation Result: " + info.getOperationResult());
-
-            String error = info.getErrorMessage();
-            if (error != null) {
-                throw new Exception("Unable to generate certificate: " + error);
-            }
-
-            CertId id = null;
-            if (info.getRequestStatus() == RequestStatus.COMPLETE) {
-                id = info.getCertId();
-            } else {
-                CertReviewResponse reviewInfo = certClient.reviewRequest(requestId);
-                certClient.approveRequest(requestId, reviewInfo);
-
-                info = certClient.getRequest(requestId);
-                id = info.getCertId();
-            }
-
-            logger.info("Serial number: " + id.toHexString());
-            BigInteger serialNumber = id.toBigInteger();
-            return Base64.encodeBase64URLSafeString(serialNumber.toByteArray());
+            return submitRequest(certClient, certEnrollmentRequest, submission);
         }
+    }
+
+    /**
+     * Authenticates the configured CA connection and creates its enrollment client.
+     * Network preparation completes before the caller's submission check.
+     * Subclasses can specialize connection setup while retaining guarded issuance.
+     */
+    protected CACertClient createCertClient(PKIClient pkiClient) throws Exception {
+        CAClient caClient = new CAClient(pkiClient);
+        AccountClient accountClient = new AccountClient(caClient);
+
+        // Here the agent credentials are stored in the ClientConfig and will
+        // be sent to the CA automatically if any of the methods being called
+        // requires REST authentication. However, the methods being called
+        // depend on the cert profile being used.
+        //
+        // If the profile has an authenticator, the request can be completed
+        // with the following methods:
+        // - CACertClient.getEnrollmentTemplate()
+        // - CACertClient.enrollRequest()
+        //
+        // The above methods do not require REST authentication, but the
+        // profile still requires authentication, so the credentials must be
+        // provided either through the request itself (i.e. using profile
+        // authentication) or by calling CAClient.login() (i.e. using REST
+        // authentication).
+        //
+        // If the profile does not have an authenticator, the request must
+        // be reviewed and approved with the following additional methods:
+        // - CACertClient.reviewRequest()
+        // - CACertClient.approveRequest()
+        //
+        // The above methods do require REST authentication so in this case
+        // it's not actually necessary to call CAClient.login(). However, to
+        // support both types of profiles the CAClient.login() needs to be
+        // called explicitly.
+        accountClient.login();
+
+        return new CACertClient(caClient);
+    }
+
+    /** Enrollment and approval can each trigger signing. Recheck after blocking preparation or review. */
+    private String submitRequest(CACertClient certClient, CertEnrollmentRequest certEnrollmentRequest,
+            SubmissionCheck submission) throws Exception {
+        submission.check();
+        CertRequestInfos infos = certClient.enrollRequest(
+                certEnrollmentRequest, authorityID, authorityDN);
+
+        logger.info("Responses:");
+        CertRequestInfo info = infos.getEntries().iterator().next();
+
+        RequestId requestId = info.getRequestID();
+
+        logger.info("- Request ID: " + requestId.toHexString());
+        logger.info("  Type: " + info.getRequestType());
+        logger.info("  Request Status: " + info.getRequestStatus());
+        logger.info("  Operation Result: " + info.getOperationResult());
+
+        String error = info.getErrorMessage();
+        if (error != null) {
+            throw new Exception("Unable to generate certificate: " + error);
+        }
+
+        CertId id = null;
+        if (info.getRequestStatus() == RequestStatus.COMPLETE) {
+            id = info.getCertId();
+        } else {
+            CertReviewResponse reviewInfo = certClient.reviewRequest(requestId);
+            try {
+                submission.check();
+            } catch (Exception e) {
+                // Enrollment already created a request. Withdraw it when the
+                // caller can no longer authorize approval, preserving its failure.
+                try {
+                    certClient.cancelRequest(requestId, reviewInfo);
+                } catch (Exception cancelFailure) {
+                    logger.warn("Unable to cancel pending CA request {}: {}",
+                            requestId.toHexString(), cancelFailure.getClass().getName());
+                    if (cancelFailure != e) {
+                        e.addSuppressed(cancelFailure);
+                    }
+                }
+                throw e;
+            }
+            certClient.approveRequest(requestId, reviewInfo);
+
+            info = certClient.getRequest(requestId);
+            id = info.getCertId();
+        }
+
+        logger.info("Serial number: " + id.toHexString());
+        BigInteger serialNumber = id.toBigInteger();
+        return Base64.encodeBase64URLSafeString(serialNumber.toByteArray());
     }
 
     @Override

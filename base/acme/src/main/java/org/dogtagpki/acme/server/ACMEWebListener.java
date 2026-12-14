@@ -36,6 +36,10 @@ public class ACMEWebListener implements ServletContextListener {
 
         ACMEEngine engine = createEngine();
         engine.setID(id);
+        // Retain the actual context path, "" for the root context. The ID
+        // alone cannot distinguish a root deployment from a webapp mounted
+        // at a context named ROOT; account URLs need the actual path.
+        engine.setContextPath(path);
         servletContext.setAttribute("engine", engine);
         try {
             engine.start();
