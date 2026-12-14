@@ -64,8 +64,8 @@ public record CAAPolicy(Set<String> issuerIdentifiers, Limits limits) {
      * Timeouts and concurrency remain provisional.
      *
      * Limit                         Default      Scope
-     * totalTimeout                  5 seconds    entire validation attempt
-     * queryTimeout                  1 second     each query, capped by time left
+     * totalTimeout                  10 seconds   entire validation attempt
+     * queryTimeout                  2 seconds    each query, capped by time left
      * maxQueries                    512          entire validation attempt
      * maxConcurrentChecks           8            one validator instance
      *
@@ -78,7 +78,7 @@ public record CAAPolicy(Set<String> issuerIdentifiers, Limits limits) {
      * capacity rejection still require deployment qualification.
      */
     static final Limits DEFAULT_LIMITS =
-            new Limits(Duration.ofSeconds(5), Duration.ofSeconds(1), 512, 8);
+            new Limits(Duration.ofSeconds(10), Duration.ofSeconds(2), 512, 8);
 
     /** Uses the initial default limits. */
     public CAAPolicy(Set<String> issuerIdentifiers) {

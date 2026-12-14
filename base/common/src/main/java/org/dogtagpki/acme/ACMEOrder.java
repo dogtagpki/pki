@@ -11,6 +11,7 @@ import java.util.Date;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonRawValue;
 import com.fasterxml.jackson.annotation.JsonInclude.Include;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -164,6 +165,8 @@ public class ACMEOrder {
         this.identifiers = identifiers;
     }
 
+    /** Stored as JSON text; the ACME wire representation is a problem object. */
+    @JsonRawValue
     public String getError() {
         return error;
     }

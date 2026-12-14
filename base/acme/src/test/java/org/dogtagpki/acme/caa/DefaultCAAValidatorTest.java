@@ -415,6 +415,42 @@ class DefaultCAAValidatorTest {
         }
     }
 
+    /** Account mismatch takes precedence when both restrictions fail, in either wire order. */
+    @Test
+    void bindingFailureReasonDoesNotDependOnParameterOrder() throws Exception {
+        for (String parameters : List.of(
+                "accounturi=https://acme.example/acct/other;validationmethods=http-01",
+                "validationmethods=http-01;accounturi=https://acme.example/acct/other")) {
+            InMemoryDNSClient client = new InMemoryDNSClient();
+            client.put("www.customer.test", record("www.customer.test", 0, "issue", ISSUER + ";" + parameters));
+            try (DefaultCAAValidator validator = new DefaultCAAValidator(client, policy())) {
+                CAADecision decision = validator.validate(requestWithContext("https://acme.example/acct/1", "dns-01"));
+                assertEquals(CAADecision.Outcome.DENY, decision.outcome(), parameters);
+                assertEquals(CAADecision.Reason.ACCOUNT_NOT_AUTHORIZED,
+                        decision.names().get(0).reason(), parameters);
+            }
+        }
+    }
+
+    /** Critical known tags are recognized without regard to case or wildcard applicability. */
+    @Test
+    void uppercaseCriticalKnownPropertiesRemainRecognized() throws Exception {
+        for (String tag : List.of("ISSUE", "ISSUEWILD", "IODEF")) {
+            for (boolean wildcard : List.of(false, true)) {
+                InMemoryDNSClient client = new InMemoryDNSClient();
+                String value = tag.equals("IODEF") ? "mailto:security@example.com" : ISSUER;
+                client.put("www.customer.test", record("www.customer.test", 128, tag, value));
+                try (DefaultCAAValidator validator = new DefaultCAAValidator(client, policy())) {
+                    CAADecision decision = validator.validate(request(name("www.customer.test", wildcard)));
+                    boolean applicable = tag.equals("ISSUE") || wildcard && tag.equals("ISSUEWILD");
+                    assertEquals(CAADecision.Outcome.ALLOW, decision.outcome(), tag);
+                    assertEquals(applicable ? CAADecision.Reason.ISSUER_AUTHORIZED
+                            : CAADecision.Reason.NO_RESTRICTION, decision.names().get(0).reason(), tag);
+                }
+            }
+        }
+    }
+
     /**
      * Matching an account in one record and a method in another cannot form a
      * grant. Reverse wire order too, then prove a wholly matching record allows.
@@ -660,8 +696,7 @@ class DefaultCAAValidatorTest {
     @Test
     void untrustedAbsenceCannotAuthorizeIssuance() throws Exception {
         InMemoryDNSClient client = new InMemoryDNSClient();
-        CAADNSClient.ResponseObservation response = new CAADNSClient.ResponseObservation(
-                "fixture", NAME.baseName(), 0, false, "fixture", Optional.empty());
+        CAADNSClient.ResponseObservation response = evidence(NAME.baseName());
         CAADNSClient.LookupResult untrusted = new CAADNSClient.LookupResult(
                 NAME.baseName(), CAADNSClient.LookupKind.ABSENT,
                 List.of(), CAADNSClient.ValidationStatus.UNTRUSTED, List.of(response));
@@ -839,7 +874,7 @@ class DefaultCAAValidatorTest {
             CAADNSClient.ResponseObservation secure = new CAADNSClient.ResponseObservation(
                     "fixture", NAME.baseName(), 0, true, "fixture", Optional.empty());
             CAADNSClient.CAARecord grant = record("www.customer.test", 0, "issue", ISSUER);
-            CAADNSClient.ResponseObservation untrusted = untrustedEvidence(NAME.baseName());
+            CAADNSClient.ResponseObservation untrusted = evidence(NAME.baseName());
             CAADNSClient.LookupResult lookup = new CAADNSClient.LookupResult(
                     NAME.baseName(), CAADNSClient.LookupKind.RRSET,
                     List.of(grant), CAADNSClient.ValidationStatus.UNTRUSTED,
@@ -981,7 +1016,7 @@ class DefaultCAAValidatorTest {
         ExecutorService workers = Executors.newFixedThreadPool(capacity);
 
         // Only admission is under test. Scheduler delays at either latch must
-        // not consume the validator's five-second DNS deadline.
+        // not consume the validator's shared attempt deadline.
         long fixedNanos = System.nanoTime();
         try (DefaultCAAValidator validator = new DefaultCAAValidator(client, policy(), completionClock, () -> fixedNanos)) {
             List<Future<CAADecision>> attempts = new ArrayList<>();
@@ -1577,14 +1612,6 @@ class DefaultCAAValidatorTest {
 
     private static CAADNSClient.CAARecord record(String owner, int flags, String tag, String value) {
         return new CAADNSClient.CAARecord(domain(owner), 60, flags, tag, value.getBytes(StandardCharsets.US_ASCII));
-    }
-
-    /**
-     * Diagnostic evidence deliberately lacking trust for rejection tests.
-     */
-    private static CAADNSClient.ResponseObservation untrustedEvidence(DNSDomainName candidate) {
-        return new CAADNSClient.ResponseObservation("fixture", candidate, 0, false,
-                "fixture", Optional.empty());
     }
 
     private static CAADNSClient.ResponseObservation evidence(DNSDomainName candidate) {

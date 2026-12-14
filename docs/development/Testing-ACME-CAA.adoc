@@ -2,16 +2,29 @@
 
 == Scope ==
 
-These instructions cover the shared CAA policy engine and optional dnsjava
-adapter. The adapter is disabled by default. Building it does not enable CAA
-enforcement in ACME. Installed enrollment and enforcement testing requires
-the separate ACME integration.
+These instructions cover the shared CAA policy engine, optional dnsjava
+adapter and ACME finalization integration. The adapter is disabled by default.
+Building it does not enable CAA enforcement in ACME. Installed enrollment
+and enforcement testing also requires an installed CA and ACME service.
 
 Start with the normal prerequisites in link:Building_PKI.md[Building PKI].
 Maven resolves the adapter dependency through its configured repositories
 and local cache; no manual JAR preparation is needed for these tests.
 
 == Maven Tests ==
+
+Tests that verify CSR signatures need native JSS and matching Maven artifacts.
+In the Fedora builder, import the installed JSS RPM artifacts before the first
+Maven run. This also supplies JSS Tomcat 10.1 from the installed RPMs
+without requiring that artifact in the public Maven repository:
+
+....
+bash tests/caa-plugin/prepare-ci.sh
+....
+
+This imports artifacts into the selected local Maven repository. Maven may
+also download plugins and dependencies. Other development environments must
+provide matching Java/native JSS through their normal build setup.
 
 Run the core tests without either optional profile:
 
@@ -29,7 +42,7 @@ python3 tests/caa-plugin/check-reports.py operational --prepare
 mvn -B -ntp -Pacme-dnsjava,acme-caa-tests \
     -pl tests/caa-plugin -am -Dapi.v1=true \
     -Ddnsjava.version="${DNSJAVA_VERSION:-3.7.1}" \
-    -Dtest='CAA*Test,DefaultCAAValidatorTest,DNSJavaCAAProviderTest,DNSJavaCAALimitsTest,DNSJavaCAATcpClientTest,!CAADNSSECIntegrationTest' \
+    -Dtest='CAA*Test,DefaultCAAValidatorTest,DNSJavaCAAProviderTest,DNSJavaCAALimitsTest,DNSJavaCAATcpClientTest,ACMEEngineCAATest,ACMEOrderServletCAATest,!CAADNSSECIntegrationTest' \
     -Dsurefire.failIfNoSpecifiedTests=false test
 python3 tests/caa-plugin/check-reports.py unit
 python3 tests/caa-plugin/check-reports.py operational
@@ -63,16 +76,18 @@ exercise IPv6 loopback. The adapter fixture uses
   and sends no queries during initialization. This does not qualify 1024
   concurrent operations.
 
-These tests establish correctness and a supported envelope. They do not
-show that the chosen ceilings are production optima. Generous timeouts isolate
+These tests check the implemented boundaries. They do not show that the
+chosen ceilings are production optima. Generous timeouts isolate
 record and redirect counts from CI worker speed; admission under a count limit
 does not guarantee completion within the default timeouts. The 16-hop allowance
-follows dnsjava's initial default. The 1024-record ceiling bounds processing
-after parsing; the diagnostic cap of 1024 UTF-16 code units is a retention policy.
-The transport default of eight matches the validator's initial concurrency
-and remains provisional. Its configurable maximum of 1024 is an
-administrative ceiling. All limits apply to their documented instance,
-not to aggregate work across every client in a process.
+follows dnsjava's default redirect allowance. The 1024-record ceiling bounds
+processing after parsing; the diagnostic cap of 1024 UTF-16 code units is a
+retention policy.
+The transport default of eight matches the validator's default concurrency.
+Deployment-specific load measurements are needed to choose a different
+capacity. Its configurable maximum of 1024 is an administrative ceiling.
+All limits apply to their documented instance, not to aggregate work across
+every client in a process.
 
 === Optional Capacity Profile ===
 
@@ -208,7 +223,9 @@ versions. Plain Maven uses the selected `dnsjava.version` without a separate
 minimum-version check; keep any override at 3.7.1 or newer.
 For plain Maven tests of a PNC artifact, its matching JAR/POM must also be
 available through Maven's configured repositories or cache. Setting an input
-directory alone does not register an artifact with plain Maven.
+directory alone does not register an artifact with plain Maven. The selected
+artifact's transitive dependencies must also be resolvable through those
+repositories or cache.
 
 === Supply the Inputs to This Checkout ===
 
@@ -286,10 +303,10 @@ are separate from installed ACME enrollment tests and product qualification.
 
 == Product Builds and Review ==
 
-Official RHCS builds obtain their approved dependency through downstream
-lookaside and bundle the PNC JAR privately in the ACME webapp. No separate
-dnsjava dependency RPM is required. Ordinary PKI and IdM builds leave the
-adapter disabled and omit both the adapter and its dependency.
+For RHCS builds, supply the approved dependency through the downstream build
+process and bundle it privately in the ACME webapp. No separate dnsjava
+dependency RPM is required. Default builds leave the adapter disabled and
+omit both the adapter and its dependency.
 
 These local developer instructions do not replace the product build
 process. Validate the exact source-generation, spec and build mode used by

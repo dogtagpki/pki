@@ -12,7 +12,6 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -318,7 +317,7 @@ class CAAIssuanceGateTest {
     void expiredDecisionBlocksCheck() throws Exception {
         MutableClock clock = new MutableClock();
         try (CAAIssuanceGate gate = timedGate(clock)) {
-            clock.onElapsedRead = () -> clock.elapsedNanos += Duration.ofSeconds(5).toNanos();
+            clock.onElapsedRead = () -> clock.elapsedNanos += CAAPolicy.DEFAULT_LIMITS.totalTimeout().toNanos();
             CAAApprovalException expired = assertThrows(CAAApprovalException.class,
                     () -> gate.check(REQUEST));
             assertEquals(CAAIssuanceGate.RejectionReason.EXPIRED, expired.reason());
@@ -335,9 +334,9 @@ class CAAIssuanceGateTest {
             CAADecision decision = checked.decision().orElseThrow();
             int queries = TestDNSProvider.lookups.get();
 
-            clock.elapsedNanos += Duration.ofSeconds(4).toNanos();
+            clock.elapsedNanos += CAAPolicy.DEFAULT_LIMITS.totalTimeout().minusNanos(1).toNanos();
             checked.checkStillValidBeforeSubmission();
-            clock.elapsedNanos += Duration.ofSeconds(1).toNanos();
+            clock.elapsedNanos++;
             CAAApprovalException expired = assertThrows(CAAApprovalException.class,
                     checked::checkStillValidBeforeSubmission);
 
@@ -360,7 +359,7 @@ class CAAIssuanceGateTest {
                 new CAAPolicy(Set.of("ca.example")), clock, () -> clock.elapsedNanos);
         try (CAAIssuanceGate gate = new CAAIssuanceGate(validator, () -> {
             long sample = clock.elapsedNanos;
-            clock.elapsedNanos += Duration.ofSeconds(5).toNanos();
+            clock.elapsedNanos += CAAPolicy.DEFAULT_LIMITS.totalTimeout().toNanos();
             return sample;
         })) {
             CAAApprovalException error = assertThrows(CAAApprovalException.class,

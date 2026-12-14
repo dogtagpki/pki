@@ -23,7 +23,6 @@ import org.dogtagpki.acme.ACMEHeader;
 import org.dogtagpki.acme.ACMENonce;
 import org.dogtagpki.acme.ACMEOrder;
 import org.dogtagpki.acme.JWS;
-import org.dogtagpki.acme.issuer.ACMEIssuer;
 import org.mozilla.jss.netscape.security.pkcs.PKCS10;
 import org.mozilla.jss.netscape.security.util.Utils;
 import org.slf4j.Logger;
@@ -163,10 +162,10 @@ public class ACMEOrderServlet extends ACMEServlet {
         byte[] csrBytes = Utils.base64decode(csr);
         PKCS10 pkcs10 = new PKCS10(csrBytes);
 
+        // Establish the requested identities before any CAA lookup.
+        // Both checks must succeed before handing this CSR to the issuer.
         engine.validateCSR(account, order, pkcs10);
-
-        ACMEIssuer issuer = engine.getIssuer();
-        String certID = issuer.issueCertificate(pkcs10);
+        String certID = engine.issueCertificateWithCAA(account, order, pkcs10);
         logger.info("Certificate issued: " + certID);
 
         order.setCertID(certID);

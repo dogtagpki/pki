@@ -206,9 +206,10 @@ public class DNSJavaCAALimitsTest {
     void diagnosticBoundariesPreserveCodesAndUnicode() throws Exception {
         String emoji = "\uD83D\uDE00";
         String[] inputs = { null, "", "x".repeat(1023), "x".repeat(1024), "x".repeat(1025),
-                "x".repeat(1023) + emoji, "x".repeat(1022) + emoji + "tail", "a\n\r\t\u0001\u2028\u2029b" };
+                "x".repeat(1023) + emoji, "x".repeat(1022) + emoji + "tail",
+                "a\n\r\t\u0001\u0080\u0085\u009f\u2028\u2029b" };
         String[] expected = { "", "", "x".repeat(1023), "x".repeat(1024), "x".repeat(1024),
-                "x".repeat(1023), "x".repeat(1022) + emoji, "a      b" };
+                "x".repeat(1023), "x".repeat(1022) + emoji, "a         b" };
         for (int i = 0; i < inputs.length; i++) {
             String input = inputs[i];
             try (DNSJavaCAAProviderTestFixture dns = new DNSJavaCAAProviderTestFixture(query -> {

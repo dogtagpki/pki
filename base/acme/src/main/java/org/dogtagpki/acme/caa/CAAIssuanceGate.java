@@ -254,7 +254,14 @@ public final class CAAIssuanceGate implements AutoCloseable {
         }
     }
 
-    private void checkOpen() {
+    /**
+     * Checks that the gate is still open without evaluating a request.
+     * Callers use this to report closure before context work whose own
+     * failures would otherwise mask the lifecycle condition.
+     *
+     * @throws CAAGateClosedException if this call observes a closed gate
+     */
+    public void checkOpen() {
         if (closed.get()) {
             throw new CAAGateClosedException();
         }

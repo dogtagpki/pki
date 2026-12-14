@@ -1144,7 +1144,7 @@ public class LDAPDatabase extends ACMEDatabase {
         }
         mods.add(LDAPModification.REPLACE, attrExpires);
 
-        ldapModify(dn, mods);
+        String authorizationDN = dn;
 
         // Delete and re-add challenge objects.  First reload this
         // authz so we can delete all existing challenges.
@@ -1161,6 +1161,10 @@ public class LDAPDatabase extends ACMEDatabase {
                     + "," + RDN_CHALLENGE + "," + baseDN;
             addChallenge(authorization.getAccountID(), challenge);
         }
+        // Publish the authorization status only after all challenge evidence
+        // is stored. A failed challenge write must not expose a valid status.
+        ldapModify(authorizationDN, mods);
+
         // NOTE: there are optimisation opportunities here.
         //
         // 1) With proper equality checks for challenge objects,
