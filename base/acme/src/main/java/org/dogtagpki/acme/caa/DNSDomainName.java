@@ -28,8 +28,11 @@ import java.util.Objects;
  * - baseName: "example.com."
  * - wildcard: true
  *
- * This DNS lookup type permits underscore labels, such as "_service.example.".
- * CertificateName applies stricter checks for names being certified.
+ * This DNS lookup type permits labels containing letters, digits, hyphens
+ * and underscores, including leading or trailing hyphens. Valid DNS labels
+ * may contain other octets (RFC 2181 Section 11); those are unsupported
+ * here and fail the lookup, which blocks issuance. Certificate and issuer
+ * identities retain hostname restrictions.
  */
 public record DNSDomainName(String asciiAbsoluteName) {
     public DNSDomainName {
@@ -46,9 +49,18 @@ public record DNSDomainName(String asciiAbsoluteName) {
         if (!asciiAbsoluteName.equals(".")) {
             for (String label : asciiAbsoluteName.substring(0, asciiAbsoluteName.length() - 1).split("\\.", -1)) {
                 if (label.isEmpty() || label.length() > 63 ||
-                        !label.matches("[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?")) {
+                        !label.matches("[a-z0-9_-]+")) {
                     throw new IllegalArgumentException("Unsupported DNS label");
                 }
+            }
+        }
+    }
+
+    /** Apply hostname restrictions to an already normalized DNS name at identity boundaries. */
+    static void validateHostName(String name) {
+        for (String label : name.substring(0, name.length() - 1).split("\\.", -1)) {
+            if (!label.matches("[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")) {
+                throw new IllegalArgumentException("Expected hostname label");
             }
         }
     }

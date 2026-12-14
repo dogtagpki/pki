@@ -771,6 +771,68 @@ else()
 
 endif (RESTEASY_VERSION)
 
+# Selection order is explicit override, prepared bundle, then system fallback.
+# System links are based on the installed webapp path, including custom prefixes.
+if(WITH_ACME_DNSJAVA)
+    if(DNSJAVA_JAR)
+        # preserve an explicit/cached override
+        if(NOT IS_ABSOLUTE "${DNSJAVA_JAR}")
+            message(FATAL_ERROR "DNSJAVA_JAR must be an absolute JAR path: ${DNSJAVA_JAR}")
+        endif()
+
+        string(FIND "${DNSJAVA_JAR}" "${CMAKE_SOURCE_DIR}/" _dnsjava_source_index)
+        if(_dnsjava_source_index EQUAL 0)
+            set(DNSJAVA_BUNDLED TRUE)
+        else()
+            file(RELATIVE_PATH DNSJAVA_LINK
+                "${DATA_INSTALL_DIR}/acme/webapps/acme/WEB-INF/lib"
+                "${DNSJAVA_JAR}")
+        endif()
+
+    else()
+        file(GLOB _dnsjava_jars "${CMAKE_SOURCE_DIR}/base/acme/lib/dnsjava-*.jar")
+        list(LENGTH _dnsjava_jars _dnsjava_jar_count)
+        if(_dnsjava_jar_count GREATER 1)
+            message(FATAL_ERROR "Multiple dnsjava JARs found in ${CMAKE_SOURCE_DIR}/base/acme/lib; keep only the runtime JAR")
+        endif()
+
+        if(_dnsjava_jar_count EQUAL 1)
+            # use bundled JAR
+
+            list(GET _dnsjava_jars 0 DNSJAVA_JAR)
+            set(DNSJAVA_BUNDLED TRUE)
+
+        else()
+            # use system JAR
+
+            if(XMVN_RESOLVE)
+                execute_process(
+                    COMMAND ${XMVN_RESOLVE} dnsjava:dnsjava
+                    OUTPUT_VARIABLE DNSJAVA_SYSTEM_JAR
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                )
+            else()
+                # Keep system discovery out of the override cache so a prepared
+                # bundle can take precedence when this build is reconfigured.
+                find_file(DNSJAVA_SYSTEM_JAR
+                    NAMES
+                        dnsjava.jar
+                    PATHS
+                        /usr/share/java
+                        /usr/share/java/dnsjava
+                )
+            endif(XMVN_RESOLVE)
+            set(DNSJAVA_JAR "${DNSJAVA_SYSTEM_JAR}")
+            if(IS_ABSOLUTE "${DNSJAVA_JAR}")
+                file(RELATIVE_PATH DNSJAVA_LINK
+                    "${DATA_INSTALL_DIR}/acme/webapps/acme/WEB-INF/lib"
+                    "${DNSJAVA_JAR}")
+            endif()
+
+        endif()
+    endif()
+endif(WITH_ACME_DNSJAVA)
+
 find_file(JASPIC_API_JAR
     NAMES
         jaspic-api.jar

@@ -119,9 +119,7 @@ public record CAAPolicy(Set<String> issuerIdentifiers, Limits limits) {
         // Configuration uses a domain without the terminating root dot. Parse
         // the absolute form for syntax checking; retain the configured spelling.
         String absoluteName = new DNSDomainName(issuer + ".").asciiAbsoluteName();
-        if (absoluteName.equals(".") || absoluteName.contains("_")) {
-            throw new IllegalArgumentException("Expected issuer DNS identifier");
-        }
+        DNSDomainName.validateHostName(absoluteName);
     }
 
     /**

@@ -75,7 +75,8 @@ public class CAAContractsTest {
         assertThrows(IllegalArgumentException.class, () -> new CAAPolicy(Set.of()));
 
         for (String issuer : List.of("", ".", "issuer.test.", "bad_issuer.test", "*.test",
-                "https://issuer.test", "bad-.test", "\u00e9.test")) {
+                "https://issuer.test", "bad-.test", "-bad.test", "-",
+                "bad name.test", "\\105ssuer.test", "\u00e9.test")) {
             assertThrows(IllegalArgumentException.class, () -> new CAAPolicy(Set.of(issuer)), issuer);
         }
     }
@@ -140,10 +141,25 @@ public class CAAContractsTest {
     void normalizesNamesAndRejectsRelativeUnicodeAndMalformedNames() {
         assertEquals(NAME, new DNSDomainName("WWW.EXAMPLE.TEST."));
 
-        for (String invalid : List.of("example.test", "a..test.", "*.test.", "bad-.test.", "\u00e9.test.", "\u212a.test.")) {
+        for (String invalid : List.of("example.test", "a..test.", "*.test.", "\\097.test.",
+                "\u00e9.test.", "\u212a.test.")) {
             assertThrows(IllegalArgumentException.class, () -> new DNSDomainName(invalid));
         }
         assertThrows(IllegalArgumentException.class, () -> new CAARequest.CertificateName(new DNSDomainName("."), false));
+    }
+
+    /** DNS lookup labels may have edge hyphens or underscores; certificate identities must not. */
+    @Test
+    void acceptsLookupLabelsWithoutBroadeningCertificateNames() {
+        for (String label : List.of("-edge", "edge-", "-", "_service")) {
+            DNSDomainName name = new DNSDomainName(label + ".provider.test.");
+            assertEquals(label + ".provider.test.", name.asciiAbsoluteName());
+            assertEquals(new DNSDomainName("provider.test."), name.parent());
+            for (boolean wildcard : List.of(false, true)) {
+                assertThrows(IllegalArgumentException.class,
+                        () -> new CAARequest.CertificateName(name, wildcard), name.asciiAbsoluteName());
+            }
+        }
     }
 
     /**
