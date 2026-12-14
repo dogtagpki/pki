@@ -85,17 +85,15 @@ public record CAARequest(
      * without a wildcard prefix; wildcard records whether the certificate identity
      * has that prefix. For *.customer.example, use customer.example. and true.
      * The host performs any required IDNA conversion before construction. DNS root
-     * and underscore labels are rejected for certificate identities.
+     * and non-hostname labels are rejected for certificate identities.
      */
     public record CertificateName(DNSDomainName baseName, boolean wildcard) {
         public CertificateName {
             Objects.requireNonNull(baseName);
+            DNSDomainName.validateHostName(baseName.asciiAbsoluteName());
             // The wildcard label adds two octets to the complete wire name.
             if (wildcard && baseName.asciiAbsoluteName().length() > 252) {
                 throw new IllegalArgumentException("Wildcard certificate DNS name is too long");
-            }
-            if (baseName.asciiAbsoluteName().equals(".") || baseName.asciiAbsoluteName().contains("_")) {
-                throw new IllegalArgumentException("Expected certificate DNS name");
             }
         }
     }

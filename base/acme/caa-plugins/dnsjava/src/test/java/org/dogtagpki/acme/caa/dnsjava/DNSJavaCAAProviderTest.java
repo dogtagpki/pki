@@ -86,6 +86,8 @@ import org.xbill.DNS.Type;
 public class DNSJavaCAAProviderTest {
 
     private static final DNSDomainName NAME = new DNSDomainName("www.customer.test.");
+    private static final List<String> ALIAS_ZONES = List.of(
+            "provider.test.", "-edge.provider.test.", "edge-.provider.test.");
 
     @Test
     void preservesConfigurationCauseWithoutExposingSettingsInFailureMessage() {
@@ -428,46 +430,95 @@ public class DNSJavaCAAProviderTest {
     }
 
     @Test
+    @Timeout(30)
     void followsCnameAndDnameToTerminalRrset() throws Exception {
-        DNSDomainName target = new DNSDomainName("www.provider.test.");
-        List<Record> aliases = List.of(
-                cname(NAME.asciiAbsoluteName(), target.asciiAbsoluteName()),
-                new DNAMERecord(name("customer.test."), DClass.IN, 45, name("provider.test.")));
-        for (Record alias : aliases) {
-            String scenario = Type.string(alias.getType());
-            try (DNSJavaCAAProviderTestFixture dns = new DNSJavaCAAProviderTestFixture(query -> {
-                String owner = query.getQuestion().getName().toString();
-                if (owner.equals(NAME.asciiAbsoluteName())) {
-                    return reply(query, Rcode.NOERROR, alias);
-                }
-                if (owner.equals(target.asciiAbsoluteName())) {
-                    return reply(query, Rcode.NOERROR,
-                            caa(owner, "issuer.test".getBytes(StandardCharsets.US_ASCII)));
-                }
-                return reply(query, Rcode.NXDOMAIN);
-            }); CAADNSClient client = open(dns)) {
-                CAADNSClient.LookupResult answer = client.resolveCaa(NAME, budget());
+        for (String zone : ALIAS_ZONES) {
+            Name target = name("www." + zone);
+            DNSDomainName expectedOwner = new DNSDomainName(target.toString());
+            List<Record> aliases = List.of(new CNAMERecord(name(NAME.asciiAbsoluteName()), DClass.IN, 30, target),
+                    new DNAMERecord(name("customer.test."), DClass.IN, 45, name(zone)));
+            for (Record alias : aliases) {
+                String scenario = Type.string(alias.getType()) + " target=" + target;
+                try (DNSJavaCAAProviderTestFixture dns = new DNSJavaCAAProviderTestFixture(query -> {
+                    Name owner = query.getQuestion().getName();
+                    if (owner.equals(name(NAME.asciiAbsoluteName()))) {
+                        return reply(query, Rcode.NOERROR, alias);
+                    }
+                    if (owner.equals(target)) {
+                        return reply(query, Rcode.NOERROR,
+                                caa(target.toString(), "issuer.test".getBytes(StandardCharsets.US_ASCII)));
+                    }
+                    return reply(query, Rcode.NXDOMAIN);
+                }); CAADNSClient client = open(dns)) {
+                    CAADNSClient.LookupResult answer = client.resolveCaa(NAME, budget());
 
-                assertEquals(CAADNSClient.LookupKind.RRSET, answer.kind(), scenario);
-                assertEquals(NAME, answer.candidate(), scenario);
-                assertEquals(target, answer.records().get(0).owner(), scenario);
-                assertEquals(List.of(NAME.asciiAbsoluteName(), target.asciiAbsoluteName()), dns.names(), scenario);
+                    assertEquals(CAADNSClient.LookupKind.RRSET, answer.kind(), scenario);
+                    assertEquals(NAME, answer.candidate(), scenario);
+                    assertEquals(expectedOwner, answer.records().get(0).owner(), scenario);
+                    assertEquals(2, answer.observations().size(), scenario);
+                    assertEquals(expectedOwner, answer.observations().get(1).question(), scenario);
+                    assertEquals(List.of(NAME.asciiAbsoluteName(), target.toString()), dns.names(), scenario);
+                }
             }
         }
     }
 
     @Test
+    @Timeout(30)
     void doesNotRequeryWhenAliasAndTerminalCaaShareResponse() throws Exception {
-        DNSDomainName target = new DNSDomainName("edge.provider.test.");
-        try (DNSJavaCAAProviderTestFixture dns = new DNSJavaCAAProviderTestFixture(query -> reply(query, Rcode.NOERROR,
-                cname(NAME.asciiAbsoluteName(), target.asciiAbsoluteName()),
-                caa(target.asciiAbsoluteName(), "issuer.test".getBytes())));
-                CAADNSClient client = open(dns)) {
-            CAADNSClient.LookupResult answer = client.resolveCaa(NAME, budget());
+        for (String zone : ALIAS_ZONES) {
+            Name target = name("www." + zone);
+            DNSDomainName expectedOwner = new DNSDomainName(target.toString());
+            List<Record> aliases = List.of(new CNAMERecord(name(NAME.asciiAbsoluteName()), DClass.IN, 30, target),
+                    new DNAMERecord(name("customer.test."), DClass.IN, 45, name(zone)));
+            for (Record alias : aliases) {
+                String scenario = Type.string(alias.getType()) + " target=" + target;
+                try (DNSJavaCAAProviderTestFixture dns = new DNSJavaCAAProviderTestFixture(query ->
+                        reply(query, Rcode.NOERROR, alias,
+                                caa(target.toString(), "issuer.test".getBytes(StandardCharsets.US_ASCII))));
+                        CAADNSClient client = open(dns)) {
+                    CAADNSClient.LookupResult answer = client.resolveCaa(NAME, oneQueryBudget());
 
-            assertEquals(CAADNSClient.LookupKind.RRSET, answer.kind());
-            assertEquals(target, answer.records().get(0).owner());
-            assertEquals(List.of(NAME.asciiAbsoluteName()), dns.names());
+                    assertEquals(CAADNSClient.LookupKind.RRSET, answer.kind(), scenario);
+                    assertEquals(expectedOwner, answer.records().get(0).owner(), scenario);
+                    assertEquals(1, answer.observations().size(), scenario);
+                    assertEquals(List.of(NAME.asciiAbsoluteName()), dns.names(), scenario);
+                }
+            }
+        }
+    }
+
+    /** Valid DNS labels outside the core's supported grammar must never yield an approval result. */
+    @Test
+    @Timeout(30)
+    void rejectsUnsupportedAliasLabelsWithoutReturningRecords() throws Exception {
+        for (String targetText : List.of("a\\.b.provider.test.", "\\255.provider.test.")) {
+            Name target = name(targetText);
+            Record alias = new CNAMERecord(name(NAME.asciiAbsoluteName()), DClass.IN, 30, target);
+            Record grant = new CAARecord(target, DClass.IN, 30, 0, "issue", "issuer.test");
+            for (boolean combined : List.of(false, true)) {
+                String scenario = "target=" + target + " combined=" + combined;
+                try (DNSJavaCAAProviderTestFixture dns = new DNSJavaCAAProviderTestFixture(query -> {
+                    if (!query.getQuestion().getName().equals(name(NAME.asciiAbsoluteName()))) {
+                        return reply(query, Rcode.NOERROR, grant);
+                    }
+                    if (combined) {
+                        return reply(query, Rcode.NOERROR, alias, grant);
+                    }
+                    return reply(query, Rcode.NOERROR, alias);
+                }); CAADNSClient client = open(dns)) {
+                    DNSLookupException error = assertThrows(DNSLookupException.class,
+                            () -> client.resolveCaa(NAME, capacityBudget()), scenario);
+                    assertEquals(DNSLookupException.Reason.MALFORMED_RESPONSE, error.failure().reason(), scenario);
+                    assertEquals(1, error.failure().partialObservations().size(), scenario);
+                    assertEquals(NAME, error.failure().partialObservations().get(0).question(), scenario);
+                    List<String> expectedQueries = List.of(NAME.asciiAbsoluteName());
+                    if (!combined) {
+                        expectedQueries = List.of(NAME.asciiAbsoluteName(), target.toString());
+                    }
+                    assertEquals(expectedQueries, dns.names(), scenario);
+                }
+            }
         }
     }
 
@@ -1729,6 +1780,7 @@ public class DNSJavaCAAProviderTest {
                 Message answer = resolver.sendAsync(query).toCompletableFuture().get(3, TimeUnit.SECONDS);
                 assertEquals(query.getQuestion(), answer.getQuestion());
                 assertFalse(held.isDone(), "The unrelated reply must leave the CAA query pending");
+                assertEquals(2, dns.acceptedConnections(), "Each query must own a separate connection");
 
                 release.countDown();
                 assertEquals(CAADNSClient.LookupKind.RRSET, held.get(3, TimeUnit.SECONDS).kind());
@@ -1920,7 +1972,8 @@ public class DNSJavaCAAProviderTest {
         }, () -> {
             decoded.countDown();
             try {
-                hold.await(5, TimeUnit.SECONDS);
+                // Only executor shutdown or failure cleanup may release submission.
+                hold.await();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }

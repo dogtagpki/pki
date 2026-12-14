@@ -29,6 +29,12 @@ adapter checks the recursive-resolver contract and answer conflicts, and
 prepares responses for strict normalization. The policy engine receives a CAA
 RRset, established absence or a typed failure.
 
+DNS evidence permits leading and trailing hyphens in alias labels. Certificate
+identities and configured issuer identifiers retain hostname restrictions.
+The core name type supports plain ASCII labels containing letters, digits,
+hyphens and underscores. Other valid DNS label bytes remain unsupported and
+cause a lookup failure that blocks issuance.
+
 Each LookupSession has a private cache so dnsjava can follow aliases using
 terminal negative data already supplied in the same response. The cache is
 not shared with another resolveCaa() call. Aliases remain visible to dnsjava;

@@ -34,13 +34,13 @@ SUITES = {
 # Exact counts also catch filters that execute only part of a suite.
 # Update these when test methods are added or removed.
 EXPECTED_TESTS = {
-    'caa.CAAContractsTest': 28,
+    'caa.CAAContractsTest': 29,
     'caa.CAADNSClientLoaderTest': 9,
     'caa.CAAIssuanceGateTest': 27,
     'caa.CAASanBudgetTest': 14,
     'caa.DefaultCAAValidatorTest': 47,
     'caa.CAALookupBudgetTest': 5,
-    'caa.dnsjava.DNSJavaCAAProviderTest': 83,
+    'caa.dnsjava.DNSJavaCAAProviderTest': 84,
     'caa.dnsjava.DNSJavaCAALimitsTest': 8,
     'caa.dnsjava.DNSJavaCAATcpClientTest': 7,
     'caa.CAAProcessCleanupTest': 3,
