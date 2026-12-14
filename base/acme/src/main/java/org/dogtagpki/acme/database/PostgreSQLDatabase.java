@@ -1251,6 +1251,11 @@ public class PostgreSQLDatabase extends ACMEDatabase {
         String authzID = authorization.getID();
         logger.info("Updating authorization " + authzID);
 
+        // As in LDAP, valid status is the publication point for complete
+        // challenge evidence, including its validation time.
+        removeAuthorizationChallenges(authzID);
+        addAuthorizationChallenges(authorization);
+
         String sql = statements.getProperty("updateAuthorization");
         logger.info("SQL: " + sql);
 
@@ -1265,9 +1270,6 @@ public class PostgreSQLDatabase extends ACMEDatabase {
 
             ps.executeUpdate();
         }
-
-        removeAuthorizationChallenges(authzID);
-        addAuthorizationChallenges(authorization);
     }
 
     private void removeAuthorizationChallenges(String authzID) throws Exception {

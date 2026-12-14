@@ -58,6 +58,8 @@ public class CAAContractsTest {
     void policiesUseDefaultOrConfiguredLimits() {
         CAAPolicy defaults = new CAAPolicy(Set.of("ca.example"));
         assertEquals(CAAPolicy.DEFAULT_LIMITS, defaults.limits());
+        assertEquals(Duration.ofSeconds(10), defaults.limits().totalTimeout());
+        assertEquals(Duration.ofSeconds(2), defaults.limits().queryTimeout());
 
         CAAPolicy.Limits custom = new CAAPolicy.Limits(
                 Duration.ofSeconds(2), Duration.ofMillis(250), 64, 4);

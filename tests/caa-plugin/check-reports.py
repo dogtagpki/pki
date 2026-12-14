@@ -20,6 +20,11 @@ SUITES = {
             'caa.CAASanBudgetTest',
             'caa.DefaultCAAValidatorTest',
             'caa.CAALookupBudgetTest',
+            'issuer.CAAPKIIssuerTest',
+            'database.CAALDAPPublicationTest',
+            'database.CAAPostgreSQLDatabaseTest',
+            'server.ACMEEngineCAATest',
+            'server.ACMEOrderServletCAATest',
         ],
         'base/acme/caa-plugins/dnsjava': [
             'caa.dnsjava.DNSJavaCAAProviderTest',
@@ -38,7 +43,7 @@ EXPECTED_TESTS = {
     'caa.CAADNSClientLoaderTest': 9,
     'caa.CAAIssuanceGateTest': 27,
     'caa.CAASanBudgetTest': 14,
-    'caa.DefaultCAAValidatorTest': 47,
+    'caa.DefaultCAAValidatorTest': 49,
     'caa.CAALookupBudgetTest': 5,
     'caa.dnsjava.DNSJavaCAAProviderTest': 84,
     'caa.dnsjava.DNSJavaCAALimitsTest': 8,
@@ -46,6 +51,11 @@ EXPECTED_TESTS = {
     'caa.CAAProcessCleanupTest': 3,
     'caa.CAADNSSECIntegrationTest': 6,
     'caa.CAAOperationalTest': 6,
+    'issuer.CAAPKIIssuerTest': 8,
+    'database.CAALDAPPublicationTest': 2,
+    'database.CAAPostgreSQLDatabaseTest': 1,
+    'server.ACMEEngineCAATest': 36,
+    'server.ACMEOrderServletCAATest': 22,
 }
 
 

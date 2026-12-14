@@ -1038,14 +1038,14 @@ public final class DNSJavaCAAProvider implements CAADNSClientProvider {
         }
 
         /**
-         * Resolver-supplied text is diagnostic only; bound and flatten it before retaining it.
+         * Resolver-supplied text is diagnostic only; bound it and flatten controls, including C1 characters.
          */
         private static ExtendedError extendedError(ExtendedErrorCodeOption option) {
             String text = option.getText();
             if (text == null) {
                 return new ExtendedError(option.getErrorCode(), Optional.empty());
             }
-            text = text.replaceAll("[\\p{Cntrl}\\u2028\\u2029]", " ");
+            text = text.replaceAll("[\\p{Cc}\\u2028\\u2029]", " ");
             int end = Math.min(MAX_DIAGNOSTIC_LENGTH, text.length());
             // Keep the String-length cap without splitting a supplementary character.
             if (end < text.length() && end > 0 && Character.isHighSurrogate(text.charAt(end - 1))) {

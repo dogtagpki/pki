@@ -3484,6 +3484,10 @@ class ACMESubsystem(PKISubsystem):
         return os.path.join(self.conf_dir, 'issuer.conf')
 
     @property
+    def caa_conf(self):
+        return os.path.join(self.conf_dir, 'caa.conf')
+
+    @property
     def realm_conf(self):
         return os.path.join(self.conf_dir, 'realm.conf')
 
@@ -3523,6 +3527,38 @@ class ACMESubsystem(PKISubsystem):
             self.issuer_conf,
             exist_ok=exist_ok,
             force=force)
+
+        # Install the shipped default-off caa.conf only when the path is
+        # absent; an existing policy or link is administrator configuration.
+        # Its shipped enabled=false preserves ordinary enrollment without
+        # requiring the optional DNS adapter. Existing-instance migration is
+        # handled by AddACMECAAConfig.
+        #
+        # A dangling caa.conf link is administrator configuration, not
+        # absence: copying would write through it and silently install a
+        # default-off policy at its target. Preserve it like AddACMECAAConfig
+        # and let the engine reject it at startup.
+        if os.path.islink(self.caa_conf) and not os.path.exists(self.caa_conf):
+            logger.info('Preserving administrator link %s', self.caa_conf)
+        elif not os.path.lexists(self.caa_conf):
+            # Stage the complete file before publishing it. A partial copy at
+            # the destination would be preserved as administrator
+            # configuration on a retry and could keep the engine from starting.
+            # Private staging avoids following an existing temporary link.
+            # Staying in conf_dir allows atomic publication on the same filesystem.
+            with tempfile.TemporaryDirectory(prefix='.caa-conf-', dir=self.conf_dir) as directory:
+                staged = os.path.join(directory, 'caa.conf')
+                self.instance.copy(os.path.join(default_conf_dir, 'caa.conf'), staged)
+                try:
+                    # Preserve any policy or link created while copying.
+                    os.link(staged, self.caa_conf)
+                except FileExistsError:
+                    logger.info('Preserving administrator configuration: %s', self.caa_conf)
+        else:
+            # Preserve an existing policy or live link even under --force:
+            # replacing either would silently disable CAA checking. Operators
+            # can remove the configuration explicitly to restore the default.
+            logger.info('Preserving existing CAA policy %s', self.caa_conf)
 
         # Copy /usr/share/pki/acme/conf/realm.conf
         # to /etc/pki/<instance>/<subsystem>/realm.conf

@@ -1,0 +1,300 @@
+:_mod-docs-content-type: PROCEDURE
+
+[id="configuring-acme-caa"]
+= Configuring ACME CAA Checking
+
+== Overview
+
+Certification Authority Authorization (CAA) records specify which certificate
+authorities a domain owner permits to issue certificates for a DNS name.
+When enabled, the ACME responder checks CAA after validating the certificate
+signing request (CSR) and before submitting it to the configured issuer.
+Every DNS name in the request must pass, including wildcard names.
+A policy denial or DNS failure blocks submission.
+CAA checking is disabled by default.
+It is configured separately from the domain-control challenges in `validators.conf`.
+The `caaIdentities` metadata advertised to ACME clients does not enable checking
+or configure the issuer identifiers accepted by the CAA policy engine.
+
+== Prerequisites
+
+* Install ACME with the optional dnsjava CAA adapter and its runtime dependencies.
+  Default PKI builds omit this adapter.
+* Configure the issuer identifiers that represent the signing CA in its
+  Certification Practice Statement (CPS).
+* Provide a trusted DNSSEC-validating resolver reachable over TCP on a numeric
+  loopback address in the ACME responder's network namespace.
+* Configure the public ACME `baseURL` in `engine.conf`.
+  Account binding uses this trusted origin to identify the requesting account.
+
+CAA enforcement supports `PKIIssuer` submitting to Dogtag CA. Configure it as
+described in xref:Configuring-ACME-with-PKI-Issuer.adoc[Configuring ACME with PKI Issuer].
+Enabling CAA with `NSSIssuer` fails startup.
+For optional adapter build instructions, see
+link:../../development/Testing-ACME-CAA.adoc[Testing ACME CAA].
+
+== Preparing the DNSSEC Resolver
+
+The dnsjava adapter delegates DNSSEC validation to the configured resolver.
+The resolver must validate signatures, the chain of trust and signed denial
+of existence, and withhold answers when validation fails.
+The adapter does not perform signature validation itself.
+
+The resolver operator is responsible for:
+
+* Authenticated trust-anchor bootstrap, updates and rollover recovery.
+* Validation policy, including disabling permissive validation and preventing
+  exceptions that bypass DNSSEC for names covered by CAA checking.
+* Protecting the resolver listener, configuration and trust-anchor state.
+* Monitoring validation failures, outages and changes to effective configuration.
+
+A loopback address restricts the connection to the local network namespace;
+it does not authenticate the process listening at that address.
+A resolver in another container with its own network namespace is not reachable
+through the ACME container's loopback address.
+
+Configure the resolver to withhold DNSSEC validation failures while allowing
+legitimately unsigned domains. The adapter accepts AD-clear answers under this
+resolver policy; the AD bit alone does not establish trust or prove that a
+domain is unsigned.
+
+== Configuring the ACME Responder
+
+Edit `caa.conf` in the instance's active `conf/acme` directory. For a default
+instance named `pki-acme`, this is `/etc/pki/pki-acme/acme/caa.conf`.
+The examples below use that instance name and default location.
+If `--conf` or `pki_instance_configuration_path` selects a custom instance
+configuration directory, use its `acme` subdirectory for both files. The
+instance's `conf` link points to the selected configuration directory.
+
+Set the public ACME URL in `/etc/pki/pki-acme/acme/engine.conf`:
+
+[literal]
+....
+baseURL=https://acme.example.com:8443/acme
+....
+
+Create or edit `/etc/pki/pki-acme/acme/caa.conf`:
+
+[literal]
+....
+enabled=true
+issuerIdentifiers=ca.example.com
+dns.class=org.dogtagpki.acme.caa.dnsjava.DNSJavaCAAProvider
+dns.settings.server=127.0.0.1
+dns.settings.port=53
+# Optional transport capacity; separate from validation concurrency.
+# dns.settings.maxPendingQueries=8
+# Optional CAA engine limits. Timeouts are milliseconds.
+# limits.totalTimeout=10000
+# limits.queryTimeout=2000
+# limits.maxQueries=512
+# limits.maxConcurrentChecks=8
+....
+
+Replace `ca.example.com` with the issuer identifier published in the CA's CPS.
+It is the value a domain owner uses in an `issue` or `issuewild` CAA property;
+it need not match the ACME service hostname or the certificate's issuer DN.
+
+The following properties are supported:
+
+`enabled`::
+Set to `true` to enable CAA checking or `false` to disable it.
+The default is `false`.
+Values must be lowercase `true` or `false`.
+
+`issuerIdentifiers`::
+Required when checking is enabled.
+A comma-separated list of ASCII issuer domain names without a final root dot.
+Matching ignores case.
+All identifiers must represent the intended signing authority; they are not
+alternative signing CAs.
+
+`dns.class`::
+Required when checking is enabled.
+For the dnsjava adapter, use
+`org.dogtagpki.acme.caa.dnsjava.DNSJavaCAAProvider`.
+
+`dns.settings.server`::
+Required by the dnsjava adapter.
+A numeric loopback address, such as `127.0.0.1` or `::1`.
+Hostnames and non-loopback addresses are rejected.
+
+`dns.settings.port`::
+The resolver's TCP port, from `1` through `65535`.
+The default is `53`.
+
+`dns.settings.maxPendingQueries`::
+Optional maximum pending TCP queries per dnsjava client, from `1` through `1024`.
+The default is `8`. A query retains its slot until the underlying transport
+completes, even if its caller stops waiting. Excess queries are rejected rather
+than queued. This capacity is separate from `limits.maxConcurrentChecks`.
+
+`limits.totalTimeout`::
+Optional total deadline for one validation attempt, in milliseconds.
+The default is `10000`; the maximum is `28800000` (eight hours).
+The deadline covers all names, parent lookups and alias traversal,
+and also bounds retained submission approval.
+The deployment must also ensure signing occurs within the permitted issuance
+window; this setting controls local submission approval.
+
+`limits.queryTimeout`::
+Optional per-query timeout, in milliseconds.
+The default is `2000`.
+The effective timeout is the smaller of this value and the attempt's remaining time.
+
+`limits.maxQueries`::
+Optional maximum DNS queries across one validation attempt.
+The default is `512`.
+When CAA checking is enabled, orders support at most 128 distinct DNS
+identities; wildcard and base names count separately. The query allowance is
+independent of that name limit.
+Each DNS query, including parent and alias queries, consumes this allowance.
+Reusing a result within the attempt does not consume another query. A limit
+of `512` does not guarantee completion within the configured timeouts.
+
+`limits.maxConcurrentChecks`::
+Optional maximum concurrent validations admitted by one validator.
+The default is `8`.
+Excess validations are rejected rather than queued.
+The dnsjava adapter separately limits pending transports through
+`dns.settings.maxPendingQueries`, which also defaults to `8`. Raising validation
+concurrency without sufficient transport capacity can cause transport admission
+failures.
+
+The `limits.*` properties configure the CAA engine, while `dns.settings.*`
+configures the DNS provider. Unknown properties outside `dns.settings.*` are
+rejected during initialization. Provider settings are validated when the
+provider is loaded. With `enabled=false`, issuer identifiers, limit values and
+provider settings are not validated, and no provider is loaded. When CAA is
+enabled, limit values must be positive integers; timeout values are milliseconds.
+Validate timeouts and capacity against the deployed resolver, expected SAN
+shapes and request concurrency. For the limit-calibration tests, see
+link:../../development/Testing-ACME-CAA.adoc[Testing ACME CAA].
+
+Configure `policy.retention.processingOrders.length` and
+`policy.retention.processingOrders.unit` in `engine.conf` to allow for the
+complete finalization operation. This retention period is separate from the
+CAA attempt deadline. If it expires during finalization, maintenance can remove
+the order, so its final result might not remain available.
+
+Protect the configuration files with the ownership and permissions used for
+other ACME instance configuration files.
+Restart the instance after changing the CAA configuration:
+
+[literal]
+....
+$ systemctl restart pki-tomcatd@pki-acme
+....
+
+== Verifying Enforcement
+
+Before relying on the configuration, verify the effective resolver policy and
+exercise issuance with controlled DNS data:
+
+* A signed CAA grant for the configured issuer permits submission.
+* A CAA policy denying that issuer blocks submission.
+* Corrupted signed data blocks submission because DNSSEC validation fails.
+* An unsigned domain with an authenticated insecure delegation remains usable.
+* Resolver unavailability blocks submission.
+* Unsatisfied `accounturi` or `validationmethods` restrictions block submission
+  when no other applicable grant authorizes the request.
+
+Check the ACME service logs for initialization and CAA evaluation failures.
+An enabled configuration with a missing adapter, invalid settings or another
+initialization failure prevents successful ACME initialization.
+During finalization, policy denials use the ACME `caa` problem type, and DNS
+lookup or validation failures use the `dns` problem type. Gate closure or
+expired/cancelled submission approval returns HTTP 503 with `serverInternal`.
+These failures block issuance. The responder attempts to save the order as
+invalid before returning the selected problem. A failed write returns a server error, and the
+stored order can remain processing. An invalid order requires a new order for
+another issuance attempt.
+Shutdown checks also apply when CAA checking is disabled.
+
+== Diagnosing Failures
+
+Use the order ID to find per-name decisions, DNS observations and submission
+messages in the ACME service logs:
+
+* Per-name decisions report the evaluation, reason, policy owner and DNS failure.
+* DNS observations include response codes and Extended DNS Error (EDE) codes.
+  For example, `rcode=2` with `ede=6` identifies SERVFAIL with DNSSEC_BOGUS.
+  AD-clear or `UNCLASSIFIED` alone does not prove that a domain is unsigned.
+* Search separately for `CAA limit exhausted`, which identifies a query or
+  capacity limit. These summaries have no order ID; use per-name decisions
+  to identify affected orders when failures overlap. DNS evaluation timeouts
+  appear as `TIMEOUT` in per-name decisions.
+* `evaluation=accepted` records the gate's approval, not certificate issuance.
+  A subsequent submission check can still reject it.
+* `submission=blocked` records a context or submission-check failure.
+  `reason=CLOSED` identifies service shutdown. `reason=EXPIRED` identifies
+  submission approval expiry, which can occur after successful per-name decisions.
+
+`ACCOUNT_NOT_AUTHORIZED` and `VALIDATION_METHOD_NOT_AUTHORIZED` identify binding
+mismatches. `MISSING_BINDING_CONTEXT` identifies missing account or method
+facts. `contextFailure=MISSING_AUTHORIZATION` means current account-owned
+authorization could not be established; it can also occur if finalization
+starts before an authorization update finishes, even when the order is ready.
+
+For persisted invalid orders, LDAP stores the problem details. PostgreSQL
+stores the status without those details; use the finalization response and
+service logs to diagnose the refusal.
+
+CAA messages omit account URIs, raw CAA values and resolver diagnostic text.
+
+== Disabling CAA Checking
+
+To disable checking, set the following property and restart the instance:
+
+[literal]
+....
+enabled=false
+....
+
+For compatibility with existing installations, a missing `caa.conf` file or
+an absent `enabled` property also disables checking.
+A dangling `caa.conf` symbolic link is a configuration error and prevents
+initialization; it is not treated as an absent policy file.
+Instance creation, migration and `pki-server acme-create --force` preserve an
+existing `caa.conf`, including a symlink, as administrator configuration.
+To change CAA checking, edit the existing policy explicitly and restart the
+instance.
+Deployments requiring enforcement must detect disabled checking and
+configuration drift.
+
+== Deployment Scope
+
+This configuration applies to ACME issuance.
+It does not add CAA checking to direct CA enrollment, EST, CMC, manual approval
+or other enrollment paths.
+For a deployment relying on ACME as its CAA enforcement point, CA authorization,
+profiles and network controls must restrict covered certificates to that route.
+DNS results are reused only within an attempt. Queries use the trusted
+resolver, which may answer from its cache.
+The configured deadline covers CAA evaluation and subsequent submission checks.
+`PKIIssuer` checks approval immediately before enrollment and again before
+approval of a pending CA request. Expiry does not cancel work already submitted.
+Custom issuers must implement equivalent checks; legacy-only PKI issuer
+overrides are rejected during enabled CAA startup.
+
+Use an automatically issuing profile that preserves all checked DNS names
+and wildcard status. An expired local attempt can leave a pending request
+at the CA. Prevent later approval or retry of such requests outside a fresh
+validated enrollment. The deployment must ensure signing occurs within
+eight hours of the check, even if the CA accepts work before a client timeout.
+ACME cannot revoke a submission by timing out.
+
+Restart ACME after host suspend or snapshot restore before resuming enrollment.
+The local elapsed-time deadline may exclude time spent suspended.
+
+DNSSEC validation for CAA does not establish DNSSEC validation for the separate
+domain-control challenges or provide multi-perspective validation.
+Enabling this feature alone does not establish public-TLS compliance.
+
+== References
+
+* link:https://www.rfc-editor.org/rfc/rfc8659.html[RFC 8659: CAA]
+* link:https://www.rfc-editor.org/rfc/rfc8657.html[RFC 8657: Account and Method Binding]
+* xref:Configuring-ACME-with-PKI-Issuer.adoc[Configuring ACME with PKI Issuer]
+* xref:Configuring-ACME-Metadata.adoc[Configuring ACME Metadata]
