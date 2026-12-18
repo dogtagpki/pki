@@ -29,8 +29,6 @@ import org.apache.commons.cli.HelpFormatter;
 import org.apache.commons.cli.Option;
 import org.apache.commons.cli.Options;
 import org.mozilla.jss.crypto.CryptoToken;
-import org.mozilla.jss.crypto.KeyPairAlgorithm;
-import org.mozilla.jss.crypto.KeyPairGenerator;
 import org.mozilla.jss.netscape.security.util.WrappingParams;
 import org.mozilla.jss.netscape.security.x509.X509CertImpl;
 
@@ -720,13 +718,14 @@ public class hsmCompatVerifyClnt {
             log("  Sensitive: " + sensitive, verbose);
             log("  Extractable: " + extractable, verbose);
 
-            KeyPairGenerator keygen = token.getKeyPairGenerator(KeyPairAlgorithm.MLKEM);
-            keygen.initialize(kemStrength);
-            if (temporary) {
-                keygen.temporaryPairs(true);
-            }
-            // TODO: Add sensitive/extractable flags when JSS supports them for ML-KEM
-            keyPair = keygen.genKeyPair();
+            keyPair = CryptoUtil.generateMLKEMKeyPair(
+                    token,
+                    kemStrength,
+                    temporary,
+                    sensitive == -1 ? null : sensitive == 1,
+                    extractable == -1 ? null : extractable == 1,
+                    null,  // usages - let token decide
+                    null); // usagesMask - let token decide
         } else {
             throw new IllegalArgumentException(
                     "Unsupported --user-key-type value: " + userKeyType + ". Valid values: RSA, EC, ML-KEM");
