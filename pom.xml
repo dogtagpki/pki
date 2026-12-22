@@ -14,6 +14,7 @@
         <github.global.server>github</github.global.server>
         <maven.compiler.source>17</maven.compiler.source>
         <maven.compiler.target>17</maven.compiler.target>
+        <jss.version>[5.9.0-SNAPSHOT,)</jss.version>
     </properties>
 
     <modules>
@@ -23,6 +24,10 @@
     <profiles>
         <profile>
             <id>acme-caa-tests</id>
+            <properties>
+                <!-- The runner selects the installed native JSS version. -->
+                <jss.version>5.9.1-SNAPSHOT</jss.version>
+            </properties>
             <!-- Keep the CAA fixture module out of ordinary reactor builds. -->
             <modules>
                 <module>tests/caa-plugin</module>

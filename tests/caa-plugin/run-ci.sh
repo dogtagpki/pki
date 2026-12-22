@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 # Usage: bash tests/caa-plugin/run-ci.sh [Maven arguments]
-# Run the required CAA suites with native JSS, BIND signing tools, Unbound and
-# Python installed. Prepare matching Maven artifacts first.
+# Run required CAA suites with native JSS, BIND signing tools, Unbound, Python
+# and xmlstarlet installed. Prepare matching Maven artifacts first.
 # DNSJAVA_VERSION selects the Maven dependency; the default is public 3.7.1.
 # Additional arguments go to Maven, for example -o after dependencies are cached.
 # Reports survive failures under tests/caa-plugin/target/ci-reports.
@@ -31,6 +31,10 @@ collect_reports() {
 }
 trap collect_reports EXIT
 
+# Open-ended dependency ranges must not select a different native JSS API.
+jss_version=$(xmlstarlet sel -t -v '/_:project/_:version' \
+    /usr/share/maven-poms/jss/jss-parent.pom)
+
 python3 -m unittest discover -s tests/caa-plugin/upgrade -p 'test_*.py' \
     2>&1 | tee "$report_dir/upgrade-helpers.log"
 python3 -m unittest discover -s tests/caa-plugin -p test_reports.py \
@@ -40,6 +44,7 @@ python3 tests/caa-plugin/check-reports.py unit --prepare
 python3 tests/caa-plugin/check-reports.py operational --prepare
 mvn -B -ntp "$@" -Pacme-dnsjava,acme-caa-tests \
     -pl tests/caa-plugin -am \
+    -Djss.version="$jss_version" \
     -Ddnsjava.version="${DNSJAVA_VERSION:-3.7.1}" \
     -Dtest='CAA*Test,DefaultCAAValidatorTest,DNSJavaCAAProviderTest,DNSJavaCAALimitsTest,DNSJavaCAATcpClientTest,ACMEEngineCAATest,ACMEOrderServletCAATest,!CAADNSSECIntegrationTest' \
     -Dsurefire.failIfNoSpecifiedTests=false test \
@@ -50,6 +55,7 @@ python3 tests/caa-plugin/check-reports.py operational
 python3 tests/caa-plugin/check-reports.py dnssec --prepare
 mvn -B -ntp "$@" -Pacme-dnsjava,acme-caa-tests \
     -pl tests/caa-plugin -am \
+    -Djss.version="$jss_version" \
     -Ddnsjava.version="${DNSJAVA_VERSION:-3.7.1}" \
     -Dtest=CAADNSSECIntegrationTest -Dcaa.test.dnssec=true \
     -Dsurefire.failIfNoSpecifiedTests=false test \

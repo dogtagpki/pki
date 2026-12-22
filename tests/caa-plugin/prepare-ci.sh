@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 # Usage: bash tests/caa-plugin/prepare-ci.sh [Maven arguments]
-# Requires the Fedora builder's JSS RPMs, Maven and xmvn-resolve. Import matching
-# JSS artifacts because public repositories do not supply every Tomcat artifact.
+# Requires the builder's JSS/JAX-RS RPMs, Maven, xmvn-resolve and javax2jakarta.
+# Import matching JSS artifacts and the branch's migrated JAX-RS dependency.
 # Only the selected Maven local repository changes; source POMs stay untouched.
 # See docs/development/Testing-ACME-CAA.adoc for setup and troubleshooting.
 set -euo pipefail
@@ -27,3 +27,14 @@ for artifact in jss-base jss-tomcat jss-tomcat-9.0 jss-tomcat-10.1; do
     mvn -B -ntp -N "$@" org.apache.maven.plugins:maven-install-plugin:3.1.2:install-file \
         -Dfile="$jar" -DpomFile="/usr/share/maven-poms/jss/$artifact.pom"
 done
+
+# RPM preparation supplies this private coordinate after migrating JAX-RS.
+# Plain Maven tests need the same input without modifying the system JAR.
+temporary_dir=$(mktemp -d)
+trap 'rm -rf "$temporary_dir"' EXIT
+jaxrs=$(xmvn-resolve org.jboss.spec.javax.ws.rs:jboss-jaxrs-api_2.0_spec)
+javax2jakarta -profile=EE "$jaxrs" "$temporary_dir/jaxrs.jar"
+mvn -B -ntp -N "$@" org.apache.maven.plugins:maven-install-plugin:3.1.2:install-file \
+    -Dfile="$temporary_dir/jaxrs.jar" \
+    -DgroupId=pki-local -DartifactId=jboss-jaxrs-api_2.0_spec \
+    -Dversion=1.0.0.Final -Dpackaging=jar -DgeneratePom=true

@@ -14,18 +14,28 @@ and local cache; no manual JAR preparation is needed for these tests.
 == Maven Tests ==
 
 Tests that verify CSR signatures need native JSS and matching Maven artifacts.
-In the Fedora builder or RHEL 8 development environment, import the installed
-JSS RPM artifacts before the first Maven run. This also supplies the installed
-JSS Tomcat 9 or 10.1 integration without requiring that artifact in the public
-Maven repository:
+Use Maven 3.6.3 or newer and import the installed JSS RPM artifacts before
+the first Maven run. This also supplies the installed JSS Tomcat integration
+without requiring that artifact in the public Maven repository:
 
 ....
 bash tests/caa-plugin/prepare-ci.sh
 ....
 
+On v11.9, the script also uses `javax2jakarta` to migrate a temporary copy
+of the installed JAX-RS API and register its `pki-local` coordinate, matching
+the branch's RPM preparation. The normal Fedora builder supplies the migration
+tool and JAX-RS package. Other environments must also provide `javax2jakarta`.
+The system JAR and source POMs are unchanged.
+
 This imports artifacts into the selected local Maven repository. Maven may
 also download plugins and dependencies. Other development environments must
 provide matching Java/native JSS through their normal build setup.
+
+The `acme-caa-tests` profile defaults to JSS `5.9.1-SNAPSHOT`, matching the
+v11.9 builder. Set `-Djss.version` to the installed JSS parent POM version
+when using another build. The CI runner reads that version automatically,
+preventing the dependency ranges from selecting newer upstream JSS libraries.
 
 Run the core tests without either optional profile:
 
@@ -74,13 +84,15 @@ The workflow separates container startup, dependency installation, Maven
 preparation and test execution into named steps:
 
 * link:../../tests/caa-plugin/prepare-ci.sh[prepare-ci.sh] imports the installed
-  JSS JARs and POMs into the local Maven cache. This keeps Java/native JSS
-  versions matched and supplies the RPM's Tomcat 10.1 artifact.
+  JSS JARs and POMs into the local Maven cache, and prepares the migrated
+  JAX-RS dependency. This supplies the RPM's Tomcat integration and the
+  branch's private Maven coordinate without requiring a populated cache.
   Repeated runs refresh those local entries without changing source POMs
   or system configuration.
 * link:../../tests/caa-plugin/run-ci.sh[run-ci.sh] runs the Python migration
   and report-checker tests, followed by the required Java unit,
-  operational and private DNSSEC suites. BIND, its signing utilities and
+  operational and private DNSSEC suites. It selects the installed JSS version
+  through the test profile. BIND, its signing utilities and
   Unbound are required for the DNSSEC suite. No installed CA, ACME service
   or LDAP server is needed. The fixture uses ephemeral loopback ports and
   a private trust anchor without changing host DNS or trust configuration.
@@ -125,6 +137,15 @@ In an already prepared development container, run:
 
 ....
 bash tests/caa-plugin/run-ci.sh
+....
+
+To check dependency preparation without relying on an existing Maven cache,
+run both scripts from a fresh checkout with the same empty repository:
+
+....
+caa_repository=$(mktemp -d)
+bash tests/caa-plugin/prepare-ci.sh -Dmaven.repo.local="$caa_repository"
+bash tests/caa-plugin/run-ci.sh -Dmaven.repo.local="$caa_repository"
 ....
 
 Both scripts accept additional Maven arguments. Add `-o` only after all
