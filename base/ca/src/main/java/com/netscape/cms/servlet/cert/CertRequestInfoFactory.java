@@ -93,23 +93,18 @@ public class CertRequestInfoFactory {
 
         CertRequestInfo info = create(request);
 
-        Method getRequestInfo = CertRequestResource.class.getMethod("getRequestInfo", RequestId.class);
-        Path certRequestPath = getRequestInfo.getAnnotation(Path.class);
-
-        UriBuilder reqBuilder = uriInfo.getBaseUriBuilder();
-        reqBuilder.path(certRequestPath.value());
+        UriBuilder reqBuilder = uriInfo.getBaseUriBuilder()
+                .path(CertRequestResource.class)
+                .path(CertRequestResource.class, "getRequestInfo");
         info.setRequestURL(reqBuilder.build(info.getRequestID()).toString());
 
-        Method getCert = CertResource.class.getMethod("getCert", CertId.class);
-        Path certPath = getCert.getAnnotation(Path.class);
-
-        UriBuilder certBuilder = uriInfo.getBaseUriBuilder();
-        certBuilder.path(certPath.value());
+        UriBuilder certBuilder = uriInfo.getBaseUriBuilder()
+                .path(CertResource.class)
+                .path(CertResource.class, "getCert");
 
         CertId certID = info.getCertId();
         if (certID != null) {
-            BigInteger serialNo = info.getCertId().toBigInteger();
-            info.setCertURL(certBuilder.build(serialNo).toString());
+            info.setCertURL(certBuilder.build(certID).toString());
         }
 
         return info;
