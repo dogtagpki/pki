@@ -11,6 +11,9 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import javax.servlet.annotation.WebServlet;
@@ -92,6 +95,8 @@ public class ACMENewOrderServlet extends ACMEServlet {
 
         ArrayList<ACMEAuthorization> pendingAuthorizations = new ArrayList<>();
 
+        Map<String, ACMEIdentifier> uniqueIdentifiers = new LinkedHashMap<>();
+
         logger.info("Generating authorization for each identifiers");
         for (ACMEIdentifier identifier : orderRequest.getIdentifiers()) {
 
@@ -104,6 +109,11 @@ public class ACMENewOrderServlet extends ACMEServlet {
                 throw new ACMEException(HttpServletResponse.SC_BAD_REQUEST, r.getError());
             }
             engine.getPolicy().validateIdentifier(identifier);
+
+            if (uniqueIdentifiers.putIfAbsent(type + ":" + value.toLowerCase(Locale.ROOT), identifier) != null) {
+                logger.info("- duplicate identifier");
+                continue;
+            }
 
             // RFC 8555 Section 7.1.3: Order Objects
             //
@@ -183,7 +193,7 @@ public class ACMENewOrderServlet extends ACMEServlet {
         ACMEOrder order = new ACMEOrder();
         order.setID(orderID);
         order.setCreationTime(currentTime);
-        order.setIdentifiers(orderRequest.getIdentifiers());
+        order.setIdentifiers(uniqueIdentifiers.values().toArray(new ACMEIdentifier[0]));
         order.setNotBefore(orderRequest.getNotBefore());
         order.setNotAfter(orderRequest.getNotAfter());
 
