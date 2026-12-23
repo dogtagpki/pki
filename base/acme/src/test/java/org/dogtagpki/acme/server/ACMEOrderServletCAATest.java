@@ -16,7 +16,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.StringWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -27,6 +29,7 @@ import java.util.logging.LogRecord;
 
 import javax.servlet.http.HttpServletResponse;
 
+import org.dogtagpki.acme.ACMEAuthorization;
 import org.dogtagpki.acme.ACMEException;
 import org.dogtagpki.acme.ACMEIdentifier;
 import org.dogtagpki.acme.ACMEOrder;
@@ -35,6 +38,7 @@ import org.dogtagpki.acme.caa.DNSLookupException;
 import org.dogtagpki.acme.issuer.ACMEIssuer;
 import org.dogtagpki.acme.server.ACMEOrderServletCAATestFixture.Provider;
 import org.dogtagpki.acme.server.ACMEOrderServletCAATestFixture.RecordingEngine;
+import org.dogtagpki.acme.validator.DNS01Validator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -285,6 +289,40 @@ public class ACMEOrderServletCAATest {
         assertEquals(400, error.getCode());
         assertEquals("urn:ietf:params:acme:error:rejectedIdentifier", error.getError().getType());
         assertEquals(List.of("nonce", "jws"), engine.events);
+    }
+
+    @Test
+    void newOrderCreatesOneAuthorizationPerDistinctIdentifier() throws Exception {
+        configure(true);
+        engine.random = new SecureRandom();
+        engine.addValidator("dns-01", new DNS01Validator());
+        ACMEOrder order = new ACMEOrder();
+        order.setIdentifiers(new ACMEIdentifier[] {
+            new ACMEIdentifier("dns", "example.org"),
+            new ACMEIdentifier("dns", "*.example.org"),
+            new ACMEIdentifier("dns", "Example.ORG"),
+            new ACMEIdentifier("dns", "example.org"),
+            new ACMEIdentifier("dns", "*.EXAMPLE.org"),
+            new ACMEIdentifier("dns", "www.example.org")
+        });
+        ACMENewOrderServlet servlet = new ACMENewOrderServlet();
+        servlet.engine = engine;
+        Map<String, String> headers = new HashMap<>();
+
+        servlet.createNewOrder(request("/new-order", jws(order.toJSON())), response(headers));
+
+        String location = headers.get("Location");
+        ACMEOrder stored = engine.getDatabase().getOrder(location.substring(location.lastIndexOf('/') + 1));
+        assertEquals(
+                List.of("example.org", "*.example.org", "www.example.org"),
+                Arrays.stream(stored.getIdentifiers()).map(ACMEIdentifier::getValue).toList());
+        List<String> authorized = new ArrayList<>();
+        for (String authzID : stored.getAuthzIDs()) {
+            ACMEAuthorization authz = engine.getDatabase().getAuthorization(authzID);
+            boolean wildcard = authz.getWildcard();
+            authorized.add((wildcard ? "*." : "") + authz.getIdentifier().getValue());
+        }
+        assertEquals(List.of("example.org", "*.example.org", "www.example.org"), authorized);
     }
 
     private void assertUnavailableOrder(ACMEException error) {
