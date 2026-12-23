@@ -166,8 +166,12 @@ ExcludeArch: i686
 # Don't build console unless --with console is specified.
 %bcond_with console
 
-# Build the optional ACME DNS adapter only with approved dnsjava build inputs.
-%bcond_with acme_dnsjava
+# Bundle dnsjava only when explicitly selected.
+%bcond_with dnsjava
+# ACME is currently the only consumer of the bundled library.
+%if %{with dnsjava} && %{with acme}
+%global with_acme_dnsjava 1
+%endif
 %global dnsjava_version 3.7.1
 %global dnsjava_upstream_version 3.7.1
 %if %{with acme_dnsjava}
@@ -1142,27 +1146,25 @@ This package provides test suite for %{product_name}.
 %autosetup -n pki-%{full_version} -p 1
 
 %if %{with acme_dnsjava}
-# Check the POM coordinates and version, and extract the embedded JAR license.
-# Verify input checksums before supplying the JAR/POM to this build.
-%{python3} - "%{dnsjava_version}" <<'PYTHON'
-from pathlib import Path
-import sys
-import xml.etree.ElementTree as ET
-from zipfile import ZipFile
+# XMvn consumes the supplied POM; the CMake build needs only the JAR.
+%if %{with xmvn}
+dnsjava_coordinates=$(xmlstarlet sel -t \
+    -v '/_:project/_:groupId' -o ':' \
+    -v '/_:project/_:artifactId' -o ':' \
+    -v '/_:project/_:version' \
+    base/acme/lib/dnsjava-%{dnsjava_version}.pom)
+if [ "$dnsjava_coordinates" != "dnsjava:dnsjava:%{dnsjava_version}" ]; then
+    echo "Supplied dnsjava POM does not match the selected artifact" >&2
+    exit 1
+fi
+%endif
 
-version = sys.argv[1]
-if tuple(int(part) for part in version.split('.redhat-')[0].split('.')) < (3, 7, 1):
-    raise SystemExit('The ACME adapter requires dnsjava 3.7.1 or newer')
-base = Path('base/acme/lib')
-pom = ET.parse(base / ('dnsjava-' + version + '.pom')).getroot()
-ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
-identity = tuple(pom.findtext('m:' + field, namespaces=ns)
-                 for field in ('groupId', 'artifactId', 'version'))
-if identity != ('dnsjava', 'dnsjava', version):
-    raise SystemExit('Supplied dnsjava POM does not match the selected artifact')
-with ZipFile(base / ('dnsjava-' + version + '.jar')) as archive:
-    Path('dnsjava-LICENSE').write_bytes(archive.read('META-INF/LICENSE'))
-PYTHON
+# Extract only the bundled library's license in a separate directory.
+mkdir -p dnsjava-license
+pushd dnsjava-license
+jar xf "../base/acme/lib/dnsjava-%{dnsjava_version}.jar" META-INF/LICENSE
+popd
+install -pm 0644 dnsjava-license/META-INF/LICENSE dnsjava-LICENSE
 %endif
 
 %if %{without runtime_deps}
@@ -1622,7 +1624,7 @@ fi
 %mvn_package org.dogtagpki.pki:pki-console        pki-console
 %endif
 
-%if %{with acme_dnsjava}
+%if %{with acme_dnsjava} && %{with xmvn}
 # Register a build-local input, without installing a separate Maven artifact.
 %mvn_artifact base/acme/lib/dnsjava-%{dnsjava_version}.pom base/acme/lib/dnsjava-%{dnsjava_version}.jar
 %mvn_config resolverSettings/metadataRepositories/repository "$PWD/.xmvn-reactor"
