@@ -326,7 +326,7 @@ generate_rpm_spec() {
     fi
 
     if [ "$WITH_ACME_DNSJAVA" = true ] ; then
-        sed -i "s/%bcond_with *acme_dnsjava\$/%bcond_without acme_dnsjava/g" "$SPEC_FILE"
+        sed -i "s/%bcond_with *dnsjava\$/%bcond_without dnsjava/g" "$SPEC_FILE"
         sed -i "s/^%global *dnsjava_version .*\$/%global dnsjava_version $DNSJAVA_VERSION/" "$SPEC_FILE"
         sed -i "s/^%global *dnsjava_upstream_version .*\$/%global dnsjava_upstream_version $DNSJAVA_UPSTREAM_VERSION/" "$SPEC_FILE"
     fi
