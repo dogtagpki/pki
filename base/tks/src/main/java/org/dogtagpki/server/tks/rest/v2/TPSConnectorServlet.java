@@ -47,8 +47,8 @@ public class TPSConnectorServlet extends TKSServlet {
     public void findConnectors(HttpServletRequest request, HttpServletResponse response) throws Exception {
         HttpSession session = request.getSession();
         logger.debug("TPSConnectorServlet.findConnectors(): session: {}", session.getId());
-        int size = request.getParameter("pageSize") == null ?
-                DEFAULT_SIZE : Integer.parseInt(request.getParameter("pageSize"));
+        int size = request.getParameter("size") == null ?
+                DEFAULT_SIZE : Integer.parseInt(request.getParameter("size"));
         int start = request.getParameter("start") == null ? 0 : Integer.parseInt(request.getParameter("start"));
         String host = request.getParameter("host");
         String port = request.getParameter("port");
