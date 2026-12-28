@@ -126,6 +126,17 @@ jobs:
           sed -En 'N; s/^ *(X509v3 Subject Alternative Name: .*)\n *(.*)$/\1\n\2/p; D' output | tee actual
           diff actual expected
 
+      - name: Check SSL server cert with ca-cert-show --pretty
+        run: |
+          SERIAL=$(docker exec pki openssl x509 -noout -serial -in sslserver.crt | sed 's/^serial=//')
+
+          docker exec pki pki ca-cert-show 0x$SERIAL --pretty | tee output
+
+          # verify SAN extension
+          echo "DNSName: www.example.com" > expected
+          sed -n 's/^ *\(DNSName: .*\)$/\1/p' output | tee actual
+          diff actual expected
+
       - name: Create SSL server cert with same subject name
         run: |
           # generate cert request

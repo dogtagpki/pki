@@ -20,8 +20,12 @@ package com.netscape.cmstools.ca;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.Locale;
 
 import org.dogtagpki.cli.CLI;
+import org.mozilla.jss.netscape.security.util.Cert;
+import org.mozilla.jss.netscape.security.util.CertPrettyPrint;
+import org.mozilla.jss.netscape.security.x509.X509CertImpl;
 
 import com.netscape.certsrv.cert.CertData;
 import com.netscape.certsrv.cert.CertDataInfo;
@@ -125,7 +129,7 @@ public class CACertCLI extends CLI {
     public static void printCertData(
             CertData certData,
             boolean showPrettyPrint,
-            boolean showEncoded) {
+            boolean showEncoded) throws Exception {
 
         System.out.println("  Serial Number: " + certData.getSerialNumber().toHexString());
         System.out.println("  Subject DN: " + certData.getSubjectDN());
@@ -144,13 +148,20 @@ public class CACertCLI extends CLI {
             System.out.println("  Revoked By: " + revokedBy);
         }
 
+        String encoded = certData.getEncoded();
         String prettyPrint = certData.getPrettyPrint();
+
+        if (showPrettyPrint && prettyPrint == null && encoded != null) {
+            // REST API v2 does not return PrettyPrint, so format the cert here
+            X509CertImpl cert = new X509CertImpl(Cert.parseCertificate(encoded));
+            prettyPrint = new CertPrettyPrint(cert).toString(Locale.getDefault());
+        }
+
         if (showPrettyPrint && prettyPrint != null) {
             System.out.println();
             System.out.println(prettyPrint);
         }
 
-        String encoded = certData.getEncoded();
         if (showEncoded && encoded != null) {
             System.out.println();
             System.out.print(encoded);
