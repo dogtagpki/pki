@@ -55,8 +55,8 @@ public class KeyServlet extends KRAServlet {
                 DEFAULT_MAXRESULTS : Integer.parseInt(request.getParameter("maxResults"));
         int maxTime = request.getParameter("maxTime") == null ?
                 DEFAULT_MAXTIME : Integer.parseInt(request.getParameter("maxTime"));
-        int size = request.getParameter("pageSize") == null ?
-                DEFAULT_SIZE : Integer.parseInt(request.getParameter("pageSize"));
+        int size = request.getParameter("size") == null ?
+                DEFAULT_SIZE : Integer.parseInt(request.getParameter("size"));
         int start = request.getParameter("start") == null ? 0 : Integer.parseInt(request.getParameter("start"));
         String realm = request.getParameter("realm");
         String owner = request.getParameter("owner");

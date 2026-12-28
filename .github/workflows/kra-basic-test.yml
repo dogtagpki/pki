@@ -1402,6 +1402,19 @@ jobs:
 
           diff expected actual
 
+      - name: Check page size of kra-key-find
+        run: |
+          docker exec pki pki \
+              -n caadmin \
+              kra-key-find \
+              --size 1 \
+              | tee output
+
+          # there are 4 keys, but only 1 should be returned
+          echo "1" > expected
+          grep -c "Key ID: 0x" output > actual
+          diff expected actual
+
       # https://github.com/dogtagpki/pki/wiki/Retrieving-Archived-Key
       - name: Retrieve secret
         run: |
